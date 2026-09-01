@@ -1,5 +1,16 @@
 # Release notes for the next version
 
+- The following unratified extensions have been added:
+  - Zimt (with Svatag/Smvatag), partial: instructions, CSRs and
+    no-paging implicit tag checks; CSR addresses are placeholders
+    pending allocation by the memory tagging TG
+
+- Updates to the [configuration file](../config/config.json.in):
+  - The supported Zimt pointer tag widths can be specified, see
+    `extensions.Zimt.supported_pointer_tag_width_4` and
+    `extensions.Zimt.supported_pointer_tag_width_7` (width 4 is
+    mandatory when Zimt is supported).
+
 - Important issues addressed and bugs fixed:
   - https://github.com/riscv/sail-riscv/issues/2199: the RCID and MCID fields in `srmcfg` were swapped
 
