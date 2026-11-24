@@ -69,6 +69,10 @@ function clause execute ZICBOZ(rs1) = {
       let vaddr = block_vaddr - negative_offset;
       match translateAddr(vaddr, access, eff_priv) {
         Err(e, _) => trap(e),
+        // Zimt (Svatag): a cache block that overlaps the VITT range raises a
+        // store/AMO access fault, before the PMP and PMA checks.
+        Ok(_, _, _) if zimt_vitt_protected(block_vaddr, cache_block_size, access, access_info) =>
+          memory_exception(E_SAMO_Access_Fault(), bits_of(vaddr), access_info),
         Ok(paddr, pbmt, _) => {
           let block_paddr = Physaddr(bits_of(paddr) & ~(zero_extend(ones(plat_cache_block_size_exp))));
 
