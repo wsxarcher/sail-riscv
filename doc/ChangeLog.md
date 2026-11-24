@@ -14,7 +14,8 @@
   - The supported Zimt pointer tag widths can be specified, see
     `extensions.Zimt.supported_pointer_tag_width_4` and
     `extensions.Zimt.supported_pointer_tag_width_7` (width 4 is
-    mandatory when Zimt is supported).
+    mandatory when Zimt is supported). Svatag depends on Svukte:
+    `extensions.Svatag.supported` requires `extensions.Svukte.supported`.
 
 - Important issues addressed and bugs fixed:
   - https://github.com/riscv/sail-riscv/issues/2199: the RCID and MCID fields in `srmcfg` were swapped
