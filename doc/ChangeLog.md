@@ -7,10 +7,14 @@
     first-stage paging (PTE.MTAG, tagcheck-exempt code pages,
     mstatus.MTAG_I and hstatus.MTAG_I), the protection of the tag
     storage (VITT range) of each mode under first-stage paging, and the
-    gating of the S-level and H-level Zimt and Svatag CSRs by
-    mstateen0.MT and hstateen0.MT. CSR addresses, the PTE.MTAG position
-    (bit 58) and the MT bit position (bit 53) are placeholders pending
-    allocation by the memory tagging TG
+    gating of the S-level and H-level Zimt and Svatag CSRs and of
+    instructions that implicitly read them (`gentag`, `checktag`,
+    `settag` and checked regular loads/stores; under first-stage paging
+    once translation identifies a tagged-data page, with VITT-range
+    checks suppressed on unchecked accesses while the mode's VITT CSR is
+    blocked) by mstateen0.MT and hstateen0.MT. CSR addresses, the
+    PTE.MTAG position (bit 58) and the MT bit position (bit 53) are
+    placeholders pending allocation by the memory tagging TG
 
 - Updates to the [configuration file](../config/config.json.in):
   - The supported Zimt pointer tag widths can be specified, see

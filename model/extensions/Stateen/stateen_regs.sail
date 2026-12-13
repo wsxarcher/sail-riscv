@@ -230,6 +230,12 @@ termination_measure is_zfinx_enabled_by_stateen() = 9 // > check_stateen_bit
 function is_csrind_enabled_by_mstateen0() -> bool = currentlyEnabled(Ext_Sscsrind) & get_mstateen(0)[stateen_bit_index(STATEEN_CSRIND)] == bitone
 function is_csrind_enabled_by_hstateen0() -> bool = currentlyEnabled(Ext_Sscsrind) & get_hstateen(0)[stateen_bit_index(STATEEN_CSRIND)] == bitone
 
+// Effective mstateen0/hstateen0 MT bit (Zimt and Svatag).
+// NOTE: an unimplemented xstateen reads as all-ones, so these report true
+// when Smstateen / Ssstateen (or H) is absent.
+function is_mt_enabled_by_mstateen0() -> bool = get_mstateen(0)[stateen_bit_index(STATEEN_MT)] == bitone
+function is_mt_enabled_by_hstateen0() -> bool = get_hstateen(0)[stateen_bit_index(STATEEN_MT)] == bitone
+
 function reset_stateen() -> unit = {
   mstateen0 = legalize_mstateen0(Mk_Mstateen0(zeros()), zeros());
   // hstateen0 and sstateen0 are not reset, but read-only one bits must read as one at startup.

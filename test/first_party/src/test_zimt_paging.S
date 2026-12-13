@@ -10,7 +10,9 @@
 // accesses and settag in the VITT range of their privilege (section 16),
 // and Svukte, which Svatag depends on: the tag accesses of U and VU-mode
 // are Svukte-qualified, so with senvcfg.UKTE (hstatus.HUKTE for HLV* in
-// HU-mode) a tag table in the upper half raises page faults (section 17).
+// HU-mode) a tag table in the upper half raises page faults (section 17),
+// and the [mh]stateen0.MT gating of non-CSR instructions under paging
+// (section 18).
 //
 // Runs in M-mode, and in S, U, HS, HU and VS-mode for what MPRV cannot
 // do (instruction fetches, HLV* in HS/HU-mode). Memory tagging uses
@@ -28,10 +30,13 @@
 // allocated them yet (see model/extensions/Zimt/zimt_regs.sail and
 // model/sys/vmem_pte.sail).
 
+#define CSR_SENVMTAGEXCLUDE0 0x5C0
+#define CSR_HENVMTAGEXCLUDE0 0x6C0
 #define CSR_SVITTS       0x5C2
 #define CSR_SVITTU       0x5C3
 #define CSR_VSVITTS      0x6C2
 #define CSR_VSVITTU      0x6C3
+#define STATEEN0_MT      (1 << 53)
 
 // [mhs]envcfg.MT_MODE: bits 35:34; [mhs]envcfg.PMM: bits 33:32.
 #define MT_MODE_SHIFT    34
@@ -125,6 +130,11 @@
 #define CODE_CMO_PREF    0x48  // cbo.clean/flush/inval + prefetch.i/r/w (t1)
 #define CODE_CBO_CLEAN   0x64  // cbo.clean (t1)
 #define CODE_CBO_INVAL   0x6C  // cbo.inval (t1)
+#define CODE_GENTAG      0x74  // gentag t4
+#define CODE_ADDTAG      0x7C  // addtag t4, t1, 1
+#define CODE_LDSP        0x84  // ld t4, 0(sp) with sp = t1
+#define CODE_VLEFF       0x98  // vle64ff.v v8, (t1)
+#define CODE_VLSEG2FF    0xA0  // vlseg2e64ff.v v8, (t1)
 
 // Section 16: the VITT range of a privilege with Sv39 and 4-bit tags is
 // 2^38 >> 5 = 2^33 bytes, from svittu (vsvittu) for U-mode (VU-mode),
@@ -150,6 +160,12 @@
 #define ENVCFG_UKTE      (1 << 8)
 #define HSTATUS_HUKTE    (1 << 24)
 
+.macro gentag rd
+  .4byte ((0x43 << 25) | (0x4 << 12) | (\rd << 7) | 0x73)
+.endm
+.macro addtag rd, rs1, imm4
+  .4byte ((0x43 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | (\rd << 7) | 0x73)
+.endm
 .macro checktag rs1, imm4
   .4byte ((0x43 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
 .endm
@@ -354,6 +370,10 @@ main:
     andi t1, t1, 3
     li t2, MT_MODE_TAG4
     bne t1, t2, pass
+    li t0, STATEEN0_MT
+    csrs CSR_MSTATEEN0, t0
+    csrs CSR_HSTATEEN0, t0
+    li t0, ENVCFG_MT_PMM
     csrs CSR_SENVCFG, t0
     li t0, VITT_S
     csrw CSR_SVITTS, t0
@@ -2592,6 +2612,438 @@ main:
     sfence.vma
     set_tag tag_u, (VA_D + 0x40), 0
 
+    // ------------------------------------------------------------------
+    // 18. [mh]stateen0.MT gating of non-CSR instructions under Sv39 and
+    //     two-stage paging (riscv-memory-tagging issue #141).
+    li t0, MSTATUS_VS
+    csrs mstatus, t0
+    csrs CSR_VSSTATUS, t0
+    csrw hgatp, zero
+    la t0, root_table
+    srli t0, t0, RISCV_PGSHIFT
+    li t1, SATP_MODE_SV39
+    slli t1, t1, 60
+    or t0, t0, t1
+    csrw vsatp, t0
+    hfence.gvma
+    hfence.vvma
+    li t0, ENVCFG_MT_PMM | MENVCFG_CBZE | MENVCFG_CBCFE | MENVCFG_CBIE
+    csrs CSR_MENVCFG, t0
+    csrs CSR_SENVCFG, t0
+    li t0, ENVCFG_MT_PMM | HENVCFG_CBZE | HENVCFG_CBCFE | HENVCFG_CBIE
+    csrs CSR_HENVCFG, t0
+
+    // 18a. Guest A leaves unmapped vsvittu/vsvitts = VA_UNM - (TVA >> 5)
+    //      and exclusion masks (~0x2 in senvmtagexclude0, ~0x4 in
+    //      henvmtagexclude0). Guest B runs with mstateen0.MT = 1,
+    //      hstateen0.MT = 0:
+    //      - VU-mode gentag, checktag, settag, and checked ld/sd/cbo.zero on
+    //        tagged-data VA_D raise CAUSE_VIRTUAL_INSTRUCTION (22), GVA = 0,
+    //        mtinst = 0, mtval2 = 0, mtval != mc_tag_va, rd/mem untouched.
+    //      - VU-mode addtag succeeds.
+    //      - VS-mode gentag succeeds (reads HS-level henvmtagexclude*);
+    //        VS-mode checktag, settag, and checked ld/sd on VA_A raise 22.
+    li t0, ~0x2
+    csrw CSR_SENVMTAGEXCLUDE0, t0
+    li t0, ~0x4
+    csrw CSR_HENVMTAGEXCLUDE0, t0
+    li t0, (VA_UNM - (TVA >> 5))
+    csrw CSR_VSVITTU, t0
+    csrw CSR_VSVITTS, t0
+    li t0, STATEEN0_MT
+    csrs CSR_MSTATEEN0, t0
+    csrc CSR_HSTATEEN0, t0
+
+    la t0, page_d
+    li a4, 0xCAFEBABE12345678
+    sd a4, 0(t0)
+    ptr t1, VA_D, 0
+    .irp code_off, CODE_GENTAG, CODE_CHECKTAG, CODE_SETTAG, CODE_LD, CODE_SD, CODE_CBO_ZERO
+        li s2, 0
+        li t4, RD_CANARY
+        run (VA_UC + \code_off), MSTATUS_MPV
+        li t5, CAUSE_VIRTUAL_INSTRUCTION
+        bne s2, t5, fail
+        bnez s4, fail          // mtinst == 0
+        bnez s5, fail          // GVA == 0
+        bnez s8, fail          // mtval2 == 0
+        li t5, (VA_UNM + (VA_D >> 5) - (TVA >> 5))
+        beq s3, t5, fail       // mtval never exposes mc_tag_va
+        expect_canary t4
+    .endr
+    la t0, page_d
+    ld t2, 0(t0)
+    bne t2, a4, fail
+    expect_tag_u VA_D, 0
+
+    // VU-mode addtag succeeds:
+    ptr t1, VA_D, 2
+    li s2, 0
+    run (VA_UC + CODE_ADDTAG), MSTATUS_MPV
+    expect_none
+    ptr t2, VA_D, 3
+    bne t4, t2, fail
+
+    // VS-mode gentag succeeds (tag 2 from henvmtagexclude0), while checktag,
+    // settag, and checked ld on VA_A raise CAUSE_VIRTUAL_INSTRUCTION:
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_GENTAG), (MSTATUS_MPP_S | MSTATUS_MPV)
+    expect_none
+    li t5, (2 << 60)
+    bne t4, t5, fail
+    ptr t1, VA_A, 0
+    .irp code_off, CODE_CHECKTAG, CODE_SETTAG, CODE_LD
+        li s2, 0
+        li t4, RD_CANARY
+        run (VA_NC + \code_off), (MSTATUS_MPP_S | MSTATUS_MPV)
+        li t5, CAUSE_VIRTUAL_INSTRUCTION
+        bne s2, t5, fail
+        bnez s5, fail
+        expect_canary t4
+    .endr
+
+    // Delegated virtual-instruction trap to HS-mode (medeleg[22]):
+    // scause = 22, hstatus.GVA = 0, htinst = 0, htval = 0, stval != mc_tag_va.
+    la t0, hs_trap
+    csrw stvec, t0
+    li t0, (1 << CAUSE_VIRTUAL_INSTRUCTION)
+    csrs medeleg, t0
+    ptr t1, VA_D, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), MSTATUS_MPV
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    bnez s4, fail
+    bnez s8, fail
+    srli t5, s7, 6
+    andi t5, t5, 1
+    bnez t5, fail              // hstatus.GVA == 0
+    li t5, (VA_UNM + (VA_D >> 5) - (TVA >> 5))
+    beq s3, t5, fail
+    expect_canary t4
+    li t0, (1 << CAUSE_VIRTUAL_INSTRUCTION)
+    csrc medeleg, t0
+
+    // Two-stage paging (vsatp = Sv39 and hgatp = Sv39x4, mapping 0x80000000
+    // gigapage while tag GPA is unmapped): VU/VS checked ld raises 22 with
+    // mtval2 = 0, GVA = 0, mtinst = 0 (never walking G-stage for mc_tag_va).
+    la t0, g_table
+    li t2, ((0x80000000 >> 12) << 10) | PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D
+    sd t2, 16(t0)
+    srli t0, t0, RISCV_PGSHIFT
+    li t2, (8 << 60)
+    or t0, t0, t2
+    csrw hgatp, t0
+    hfence.gvma
+    ptr t1, VA_D, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), MSTATUS_MPV
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    bnez s4, fail
+    bnez s5, fail
+    bnez s8, fail              // mtval2 == 0
+    expect_canary t4
+    csrw hgatp, zero
+    hfence.gvma
+
+    // 18b. Non-trapping unchecked accesses under Sv39 when [mh]stateen0.MT = 0:
+    //      - untagged data page (VA_B in S/VS),
+    //      - sp-based load on tagged-data page (VA_A / VA_D),
+    //      - tagcheck-exempt code page (VA_XC / VA_UXC) accessing tagged-data
+    //        page (whereas checktag/settag on VA_XC/VA_UXC still trap!),
+    //      - supervisor access to user tagged-data page (SUM = 1, VA_D),
+    //      - Zicbom/Zicbop (CODE_CMO_PREF).
+    // Test both (mstateen0.MT = 1, hstateen0.MT = 0) at V=1 and
+    // (mstateen0.MT = 0) at V=0 and V=1:
+    la t0, page_a
+    sd a4, 0(t0)
+    la t0, page_b
+    sd a4, 0(t0)
+
+    // At V=1 with mstateen0.MT = 1, hstateen0.MT = 0:
+    ptr t1, VA_B, 5            // untagged S/VS page, even with mismatching tag
+    li s2, 0
+    run (VA_NC + CODE_LD), (MSTATUS_MPP_S | MSTATUS_MPV)
+    expect_none
+    bne t4, a4, fail
+    ptr t1, VA_D, 5            // sp-based in VU-mode on tagged-data page
+    li s2, 0
+    run (VA_UC + CODE_LDSP), MSTATUS_MPV
+    expect_none
+    bne t4, a4, fail
+    // Exempt code page VA_UXC / VA_XC: ld succeeds, checktag & settag trap!
+    ptr t1, VA_D, 5
+    li s2, 0
+    run (VA_UXC + CODE_LD), MSTATUS_MPV
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    run (VA_UXC + CODE_CHECKTAG), MSTATUS_MPV
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    li s2, 0
+    run (VA_UXC + CODE_SETTAG), MSTATUS_MPV
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    // CMO/prefetch on tagged-data page:
+    li s2, 0
+    run (VA_UC + CODE_CMO_PREF), MSTATUS_MPV
+    expect_none
+    // VS-mode access to VU tagged-data page VA_D with vsstatus.SUM = 1:
+    li t0, MSTATUS_SUM
+    csrs CSR_VSSTATUS, t0
+    ptr t1, VA_D, 5
+    li s2, 0
+    run (VA_NC + CODE_LD), (MSTATUS_MPP_S | MSTATUS_MPV)
+    expect_none
+    bne t4, a4, fail
+    li t0, MSTATUS_SUM
+    csrc CSR_VSSTATUS, t0
+
+    // With mstateen0.MT = 0 (blocks S, U, VS, VU, and HS/HU HLV):
+    li t0, STATEEN0_MT
+    csrc CSR_MSTATEEN0, t0
+    li t0, (VA_UNM - (TVA >> 5))
+    csrw CSR_SVITTS, t0
+    csrw CSR_SVITTU, t0
+
+    // S-mode checked ld on VA_A traps (2), untagged VA_B succeeds, exempt
+    // VA_XC ld succeeds while VA_XC checktag traps (2), S->U (SUM=1) VA_D
+    // succeeds:
+    ptr t1, VA_A, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    expect_canary t4
+    ptr t1, VA_B, 5
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    bne t4, a4, fail
+    ptr t1, VA_A, 5
+    li s2, 0
+    run (VA_XC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    run (VA_XC + CODE_CHECKTAG), MSTATUS_MPP_S
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    li t0, MSTATUS_SUM
+    csrs mstatus, t0
+    ptr t1, VA_D, 5
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    bne t4, a4, fail
+    li t0, MSTATUS_SUM
+    csrc mstatus, t0
+
+    // U-mode checked ld on VA_D traps (2), sp-based and VA_UXC ld succeed:
+    ptr t1, VA_D, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), 0
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    expect_canary t4
+    ptr t1, VA_D, 5
+    li s2, 0
+    run (VA_UC + CODE_LDSP), 0
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    run (VA_UXC + CODE_LD), 0
+    expect_none
+    bne t4, a4, fail
+
+    // 18c. Priority, page straddle, fault-only-first vector load, and
+    //      VITT-range side-channel prevention under Sv39:
+    //      - Unmapped VA_UNM faults with CAUSE_LOAD_PAGE_FAULT (13) at
+    //        VA_UNM before PTE.MTAG can classify the page as checked:
+    ptr t1, VA_UNM, 0
+    li s2, 0
+    run (VA_UC + CODE_LD), 0
+    expect_trap CAUSE_LOAD_PAGE_FAULT, VA_UNM
+    li t0, STATEEN0_MT
+    csrs CSR_MSTATEEN0, t0
+    csrc CSR_HSTATEEN0, t0
+    li s2, 0
+    run (VA_UC + CODE_LD), MSTATUS_MPV
+    expect_trap CAUSE_LOAD_PAGE_FAULT, VA_UNM
+
+    //      - Straddling 8-byte load across untagged VA_N (PTE.MTAG = 0) and
+    //        tagged-data VA_T (PTE.MTAG = 1): checked per Rule 6, so it
+    //        raises virtual-instruction (VS, hstateen0.MT = 0) and
+    //        illegal-instruction (S, mstateen0.MT = 0) with rd untouched:
+    ptr t1, (VA_N + 0xFFC), 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_LD), (MSTATUS_MPP_S | MSTATUS_MPV)
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    expect_canary t4
+    li t0, STATEEN0_MT
+    csrc CSR_MSTATEEN0, t0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    expect_canary t4
+
+    //      - Fault-only-first vle64ff.v (vl = 2, RVV §31.7.7):
+    //        * At VA_T (element 0 on tagged-data page): raises illegal (2) /
+    //          virtual (22) instruction with vl = 2 unmodified and vstart = 0.
+    //        * At VA_N + 0xFF8 (element 0 in untagged VA_N, element 1 in
+    //          tagged-data VA_T): no trap; loads element 0 (a4) and trims
+    //          vl = 1 (vstart = 0), while vlseg2e64ff.v at VA_N + 0xFF8
+    //          (element 0 field 1 in VA_T, still i == 0!) traps with vl = 2.
+    la t0, page_b
+    li t2, 0xFF8
+    add t0, t0, t2
+    sd a4, 0(t0)
+    // Element 0 on VA_T -> traps (S with mstateen0.MT = 0):
+    vsetivli zero, 2, e64, m1, ta, ma
+    vmv.v.i v8, 0
+    ptr t1, VA_T, 0
+    li s2, 0
+    run (VA_NC + CODE_VLEFF), MSTATUS_MPP_S
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    csrr t5, vstart
+    bnez t5, fail
+    csrr t5, vl
+    li t6, 2
+    bne t5, t6, fail
+    // Element 1 on VA_T (VA_N + 0xFF8) -> trims vl = 1, loads element 0:
+    ptr t1, (VA_N + 0xFF8), 0
+    li s2, 0
+    run (VA_NC + CODE_VLEFF), MSTATUS_MPP_S
+    expect_none
+    csrr t5, vstart
+    bnez t5, fail
+    csrr t5, vl
+    li t6, 1
+    bne t5, t6, fail
+    vmv.x.s t5, v8
+    bne t5, a4, fail
+    // Segment field j = 1 of element i = 0 on VA_T -> traps with vl = 2:
+    vsetivli zero, 2, e64, m1, ta, ma
+    li s2, 0
+    run (VA_NC + CODE_VLSEG2FF), MSTATUS_MPP_S
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    csrr t5, vl
+    li t6, 2
+    bne t5, t6, fail
+
+    // Same in VS-mode with mstateen0.MT = 1, hstateen0.MT = 0:
+    li t0, STATEEN0_MT
+    csrs CSR_MSTATEEN0, t0
+    csrc CSR_HSTATEEN0, t0
+    vsetivli zero, 2, e64, m1, ta, ma
+    vmv.v.i v8, 0
+    ptr t1, VA_T, 0
+    li s2, 0
+    run (VA_NC + CODE_VLEFF), (MSTATUS_MPP_S | MSTATUS_MPV)
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    csrr t5, vstart
+    bnez t5, fail
+    csrr t5, vl
+    li t6, 2
+    bne t5, t6, fail
+    ptr t1, (VA_N + 0xFF8), 0
+    li s2, 0
+    run (VA_NC + CODE_VLEFF), (MSTATUS_MPP_S | MSTATUS_MPV)
+    expect_none
+    csrr t5, vl
+    li t6, 1
+    bne t5, t6, fail
+    vmv.x.s t5, v8
+    bne t5, a4, fail
+    vsetivli zero, 2, e64, m1, ta, ma
+    li s2, 0
+    run (VA_NC + CODE_VLSEG2FF), (MSTATUS_MPP_S | MSTATUS_MPV)
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+
+    //      - VITT-range side-channel prevention: set svittu = TVA and
+    //        vsvittu = TVA so the stale VITT range [TVA, TVA + 2^33) covers
+    //        all test pages. When blocked by hstateen0.MT = 0 (VU) or
+    //        mstateen0.MT = 0 (U):
+    //        * unchecked accesses (VA_UXC -> VA_D, CODE_LDSP -> VA_D) do
+    //          NOT raise VITT-range CAUSE_LOAD_ACCESS (no leak of *vitt*);
+    //        * checked ld and settag raise virtual/illegal-instruction (not
+    //          CAUSE_LOAD_ACCESS / CAUSE_STORE_ACCESS);
+    //        * positive control: re-enabling [mh]stateen0.MT = 1 makes the
+    //          same unchecked VA_UXC -> VA_D load raise CAUSE_LOAD_ACCESS.
+    li t0, TVA
+    csrw CSR_SVITTU, t0
+    csrw CSR_VSVITTU, t0
+    // VU-mode (mstateen0.MT = 1, hstateen0.MT = 0):
+    ptr t1, VA_D, 0
+    li s2, 0
+    run (VA_UXC + CODE_LD), MSTATUS_MPV
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    run (VA_UC + CODE_LDSP), MSTATUS_MPV
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), MSTATUS_MPV
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    expect_canary t4
+    li s2, 0
+    run (VA_UC + CODE_SETTAG), MSTATUS_MPV
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    // U-mode (mstateen0.MT = 0):
+    li t0, STATEEN0_MT
+    csrc CSR_MSTATEEN0, t0
+    li s2, 0
+    run (VA_UXC + CODE_LD), 0
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), 0
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    expect_canary t4
+    li s2, 0
+    run (VA_UC + CODE_SETTAG), 0
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    // Positive control ([mh]stateen0.MT = 1): VA_UXC -> VA_D raises access fault!
+    li t0, STATEEN0_MT
+    csrs CSR_MSTATEEN0, t0
+    csrs CSR_HSTATEEN0, t0
+    li s2, 0
+    run (VA_UXC + CODE_LD), 0
+    expect_access CAUSE_LOAD_ACCESS, VA_D
+    li s2, 0
+    run (VA_UXC + CODE_LD), MSTATUS_MPV
+    expect_access CAUSE_LOAD_ACCESS, VA_D
+    li t5, 1
+    bne s5, t5, fail
+
+    csrw CSR_SENVMTAGEXCLUDE0, zero
+    csrw CSR_HENVMTAGEXCLUDE0, zero
+    li t0, MSTATUS_VS
+    csrc CSR_VSSTATUS, t0
+    csrc mstatus, t0
+
 pass:
     call cleanup
     mv ra, s11
@@ -2623,6 +3075,9 @@ cleanup:
     csrw CSR_SVITTU, zero
     csrw CSR_VSVITTS, zero
     csrw CSR_VSVITTU, zero
+    li t0, STATEEN0_MT
+    csrc CSR_HSTATEEN0, t0
+    csrc CSR_MSTATEEN0, t0
     ret
 
 // M-mode trap handler. An ecall returns to the M-mode code at s10.
@@ -2699,6 +3154,19 @@ code_page:
     cbo_clean 6            // CODE_CBO_CLEAN: cbo.clean (t1)
     ecall
     cbo_inval 6            // CODE_CBO_INVAL: cbo.inval (t1)
+    ecall
+    gentag 29              // CODE_GENTAG: gentag t4
+    ecall
+    addtag 29, 6, 1        // CODE_ADDTAG: addtag t4, t1, 1
+    ecall
+    mv a3, sp              // CODE_LDSP: ld t4, 0(sp) with sp = t1
+    mv sp, t1
+    ld t4, 0(sp)
+    mv sp, a3
+    ecall
+    vle64ff.v v8, (t1)     // CODE_VLEFF: vle64ff.v v8, (t1)
+    ecall
+    vlseg2e64ff.v v8, (t1) // CODE_VLSEG2FF: vlseg2e64ff.v v8, (t1)
     ecall
 .p2align 12
 // ld t4, 0(t1) straddling straddle_p0 and straddle_p1, then ecall.

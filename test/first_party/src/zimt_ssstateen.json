@@ -1,0 +1,12 @@
+{
+  "extensions": {
+    "Stateen": {
+      "Smstateen": {
+        "supported": false
+      },
+      "Ssstateen": {
+        "supported": true
+      }
+    }
+  }
+}

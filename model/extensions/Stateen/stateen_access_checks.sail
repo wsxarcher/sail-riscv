@@ -88,7 +88,8 @@ function stateen_allows_CSR_access(csr : csreg, priv : Privilege, _access_type :
     // Smstateen is implemented and mstateen0.MT=0", and the access to the
     // S-level ones from VS-mode "causes virtual instruction exception if
     // Ssstateen is implemented, hstateen0.MT=0, and mstateen0.MT=1 or
-    // Smstateen is not implemented".
+    // Smstateen is not implemented". Non-CSR instructions that implicitly
+    // read these CSRs are gated in zimt_tag_ops.sail (issue #141).
     // senvmtagexclude0, senvmtagexclude1, svitts, svittu
     (0x5C0, priv) => check_stateen_bit(priv, STATEEN_MT, 0),
     (0x5C1, priv) => check_stateen_bit(priv, STATEEN_MT, 0),

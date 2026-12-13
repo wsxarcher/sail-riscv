@@ -26,6 +26,9 @@
 //    trap change nothing (also from U-mode, VU-mode, and VS-mode to the
 //    H-level CSRs with both bits set).
 // 4. The M-level CSRs are not gated.
+// 5. Non-CSR instructions that implicitly read gated Zimt/Svatag CSRs
+//    (gentag, checktag, settag, and checked regular loads/stores; issue
+//    #141) raise illegal- or virtual-instruction exceptions when blocked.
 // senvmtagexclude1 and henvmtagexclude1 hold what M-mode reads back (they
 // are hardwired to zero without 7-bit tags).
 //
@@ -33,6 +36,7 @@
 // PLACEHOLDERS; the draft specification has not allocated them yet (see
 // model/extensions/Zimt/zimt_regs.sail and Stateen/stateen_regs.sail).
 
+#define CSR_MMTAGEXCLUDE0    0x7C0
 #define CSR_MENVMTAGEXCLUDE0 0x7C2
 #define CSR_MVITT            0x7C4
 #define CSR_SENVMTAGEXCLUDE0 0x5C0
@@ -47,18 +51,61 @@
 #define STATEEN0H_MT         (1 << (53 - 32))
 #define MT_MODE_SHIFT        34
 #define MT_MODE_TAG4         2
+#define MT_MODE_TAG7         3
+#define PMM_SHIFT            32
+#define PMM_PMLEN_7          2
+#define ENVCFG_CMO           0xF0
+#define ENVCFG_MT_PMM        ((MT_MODE_TAG4 << MT_MODE_SHIFT) | (PMM_PMLEN_7 << PMM_SHIFT) | ENVCFG_CMO)
+#define HSTATUS_SPVP_BIT     (1 << 8)
+#define HSTATUS_HU_BIT       (1 << 9)
+#define HSTATUS_MTAG_I       (1 << 10)
+#define HSTATUS_HUPMM        (PMM_PMLEN_7 << 48)
+#define HSTATUS_VUMT         (MT_MODE_TAG4 << 50)
+#define MSTATUS_MPP_S        (1 << 11)
+#define MSTATUS_GVA_BIT      (1 << 38)
+#define MSTATUS_MTAG_I       (1 << 40)
+#define MCONTROL6_ALL_LDST   ((6 << 60) | (1 << 24) | (1 << 23) | (1 << 4) | (1 << 3) | 3)
 
 #define CAUSE_ILLEGAL        CAUSE_ILLEGAL_INSTRUCTION
 #define CAUSE_VIRTUAL        CAUSE_VIRTUAL_INSTRUCTION
 
+.macro gentag rd
+    .4byte ((0x43 << 25) | (0x4 << 12) | (\rd << 7) | 0x73)
+.endm
+.macro addtag rd, rs1, imm4
+    .4byte ((0x43 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | (\rd << 7) | 0x73)
+.endm
+.macro checktag rs1, imm4
+    .4byte ((0x43 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
+.endm
+.macro settag rs1, imm4
+    .4byte ((0x41 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
+.endm
+.macro cbo_inval rs1
+    .4byte ((0 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_clean rs1
+    .4byte ((1 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_flush rs1
+    .4byte ((2 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_zero rs1
+    .4byte ((4 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro prefetch_r off, rs1
+    .4byte ((((\off) & 0xFE0) << 20) | (1 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
+.endm
+
 // What a read that traps leaves in its register (s3).
 #define SENTINEL             0x0123456789abcdef
 
-#define M_MODE  PRV_M, 0
-#define HS_MODE PRV_S, 0
-#define U_MODE  PRV_U, 0
-#define VS_MODE PRV_S, 1
-#define VU_MODE PRV_U, 1
+#define M_MODE      PRV_M, 0
+#define HS_MODE     PRV_S, 0
+#define U_MODE      PRV_U, 0
+#define HU_MODE_ARG PRV_U, 0
+#define VS_MODE     PRV_S, 1
+#define VU_MODE     PRV_U, 1
 
 // Run the code at label in privilege mpp with V = mpv; its ebreak returns to
 // M-mode here. record_trap records the cause of an illegal or virtual
@@ -83,6 +130,19 @@
     in_mode \mpp, \mpv, \label
     li t0, \cause
     bne s2, t0, fail
+.endm
+
+.macro check_hs label, cause
+    check_csr HS_MODE, \label, \cause
+.endm
+.macro check_u label, cause
+    check_csr U_MODE, \label, \cause
+.endm
+.macro check_vs label, cause
+    check_csr VS_MODE, \label, \cause
+.endm
+.macro check_vu label, cause
+    check_csr VU_MODE, \label, \cause
 .endm
 
 // Read the CSR at label (read_s<n> or read_h<n>) into s3: entry n of table
@@ -366,6 +426,465 @@ main:
     expect CSR_MENVMTAGEXCLUDE0, 0x80
     expect CSR_MVITT, 0xc1000000
 
+    // ------------------------------------------------------------------
+    // 5. Non-CSR instructions that implicitly read Zimt/Svatag CSRs
+    //    (riscv-memory-tagging issue #141): gentag, checktag, settag, and
+    //    checked regular loads/stores under Bare first-stage translation.
+    la t0, record_trap_insn
+    csrw mtvec, t0
+    li t0, MSTATUS_FS | MSTATUS_VS
+    csrs mstatus, t0
+    csrs CSR_VSSTATUS, t0
+
+    // Valid tag table for data_buf (tags initialized to 5), plus an
+    // unmapped tag table base (UNMAPPED_VITT = 0x40000000) to verify that
+    // stateen traps never access tag memory or expose mc_tag_va in mtval.
+    la t0, data_buf
+    srli t0, t0, 5
+    la t1, tag_buf + 0x1000
+    sub s7, t1, t0
+    li t2, -4096
+    and s7, s7, t2         // 4 KiB-aligned VITT base placing data_buf's tags in tag_buf
+    add t1, s7, t0         // exact tag byte of data_buf
+    li t0, 0x55
+    sb t0, 0(t1)
+    sb t0, 1(t1)
+    sb t0, 2(t1)
+    sb t0, 3(t1)
+    la t0, data_buf
+    li t1, 0x1122334455667788
+    sd t1, 0(t0)
+    sd t1, 8(t0)
+    li t1, (5 << 60)
+    or a1, t0, t1          // a1 = data_buf tagged with 5 (matches tag_buf)
+
+    // Single-permitted-tag masks for gentag verification when allowed:
+    // M -> tag 1, S/HS -> tag 2, U/VU -> tag 3, VS -> tag 4.
+    li t0, ~0x2
+    csrw CSR_MMTAGEXCLUDE0, t0
+    li t0, ~0x4
+    csrw CSR_MENVMTAGEXCLUDE0, t0
+    li t0, ~0x8
+    csrw CSR_SENVMTAGEXCLUDE0, t0
+    li t0, ~0x10
+    csrw CSR_HENVMTAGEXCLUDE0, t0
+
+    // 5a. xMT_MODE == 00 (memory tagging disabled): gentag, addtag,
+    //     checktag, settag, and regular loads/stores never trap even when
+    //     mstateen0.MT = 0 and hstateen0.MT = 0 and VITT CSRs are unmapped.
+    csrw CSR_MSTATEEN0, zero
+    csrw CSR_HSTATEEN0, zero
+    li t0, 0x40000000
+    csrw CSR_SVITTS, t0
+    csrw CSR_SVITTU, t0
+    csrw CSR_VSVITTS, t0
+    csrw CSR_VSVITTU, t0
+    li t0, (PMM_PMLEN_7 << PMM_SHIFT) | ENVCFG_CMO
+    csrw CSR_MENVCFG, t0
+    csrw CSR_SENVCFG, t0
+    csrw CSR_HENVCFG, t0
+    .irp chk_m, check_hs, check_u, check_vs, check_vu
+        li s3, SENTINEL
+        \chk_m insn_gentag, 0
+        bnez s3, fail
+        li s3, SENTINEL
+        \chk_m insn_addtag, 0
+        bne s3, a1, fail
+        \chk_m insn_checktag, 0
+        \chk_m insn_settag, 0
+        li s3, SENTINEL
+        \chk_m insn_ld, 0
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+    .endr
+
+    // 5b. Enable MT (Tag4, PMLEN=7) across HS, U, VS, VU, and HU HLV
+    //     (enable MSECCFG.MT_MODE only around the M-mode checks so the
+    //     M-mode trap handler runs with M-mode tagging off).
+    li t0, ENVCFG_MT_PMM
+    csrw CSR_MENVCFG, t0
+    csrw CSR_SENVCFG, t0
+    csrw CSR_HENVCFG, t0
+    csrw CSR_MVITT, s7
+
+    // Keep *vitt* pointing to unmapped 0x40000000 while testing trapping
+    // modes so any leaked mc_tag_va or accidental tag access would fault
+    // with CAUSE_LOAD_ACCESS/CAUSE_STORE_ACCESS or expose 0x40000000+.
+
+    // State (mstateen0.MT = 0, after hstateen0.MT = 1 and after = 0):
+    .irp h_init, 1, 0
+        csrw CSR_MSTATEEN0, s9
+        .if \h_init
+        csrw CSR_HSTATEEN0, s9
+        .else
+        csrw CSR_HSTATEEN0, zero
+        .endif
+        csrw CSR_MSTATEEN0, zero
+
+        // M-mode gentag, checktag, settag, ld, MPRV=1 (MPP=S, U, VS, VU)
+        // and M-mode HLV/HSV: never restricted by mstateen0.MT = 0.
+        csrw CSR_SVITTS, s7
+        csrw CSR_SVITTU, s7
+        csrw CSR_VSVITTS, s7
+        csrw CSR_VSVITTU, s7
+        li t0, (MT_MODE_TAG4 << MT_MODE_SHIFT) | (PMM_PMLEN_7 << PMM_SHIFT)
+        csrs CSR_MSECCFG, t0
+        gentag 19          // s3 = tag 1
+        li t0, (1 << 60)
+        bne s3, t0, fail
+        checktag 11, 0     // a1
+        ld s3, 0(a1)
+        li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT)
+        csrc CSR_MSECCFG, t0
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+        // M-mode MPRV=1 to S, U, VS, VU:
+        .irp mprv_bits, (MSTATUS_MPRV | MSTATUS_MPP_S), (MSTATUS_MPRV), (MSTATUS_MPRV | MSTATUS_MPP_S | MSTATUS_MPV), (MSTATUS_MPRV | MSTATUS_MPV)
+            li t0, MSTATUS_MPP | MSTATUS_MPV | MSTATUS_MPRV
+            csrc mstatus, t0
+            li t0, \mprv_bits
+            csrs mstatus, t0
+            li s3, SENTINEL
+            ld s3, 0(a1)
+            li t0, MSTATUS_MPRV | MSTATUS_MPV
+            csrc mstatus, t0
+            li t0, 0x1122334455667788
+            bne s3, t0, fail
+        .endr
+        // M-mode HLV (SPVP=0 and SPVP=1):
+        csrw hstatus, zero
+        hlv.d s3, (a1)
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+        li t0, HSTATUS_SPVP_BIT
+        csrw hstatus, t0
+        hlv.d s3, (a1)
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+
+        // Point S/H VITT CSRs to unmapped 0x40000000 for less-privileged tests:
+        li t0, 0x40000000
+        csrw CSR_SVITTS, t0
+        csrw CSR_SVITTU, t0
+        csrw CSR_VSVITTS, t0
+        csrw CSR_VSVITTU, t0
+
+        // addtag never traps in any mode:
+        .irp chk_m, check_hs, check_u, check_vs, check_vu
+            li s3, SENTINEL
+            \chk_m insn_addtag, 0
+            li t0, (6 << 60)
+            xor t0, t0, a1
+            li t1, (5 << 60)
+            xor t0, t0, t1
+            bne s3, t0, fail
+        .endr
+
+        // gentag with mstateen0.MT = 0:
+        //   HS-mode reads menvmtagexclude* -> succeeds (tag 2)!
+        //   U, VS, VU -> CAUSE_ILLEGAL, s3 untouched!
+        li s3, SENTINEL
+        check_hs insn_gentag, 0
+        li t0, (2 << 60)
+        bne s3, t0, fail
+        .irp chk_m, check_u, check_vs, check_vu
+            li s3, SENTINEL
+            \chk_m insn_gentag, CAUSE_ILLEGAL
+            li t0, SENTINEL
+            bne s3, t0, fail
+        .endr
+
+        // checktag, settag, and checked loads/stores with mstateen0.MT = 0:
+        //   HS, U, VS, VU -> CAUSE_ILLEGAL, no memory/tag change, GVA = 0,
+        //   mtinst = 0, mtval != mc_tag_va, vstart = 0, vl preserved.
+        .irp chk_m, check_hs, check_u, check_vs, check_vu
+            .irp op_lbl, insn_checktag, insn_settag, insn_ld, insn_sd, insn_cld, insn_csd, insn_fld, insn_fsd, insn_lr, insn_sc_fail, insn_amo, insn_cbo_zero, insn_vle, insn_vse, insn_vleff, insn_vlse, insn_vluxei, insn_vlseg2, insn_vl1r, insn_vs1r, insn_vlm, insn_vsm
+                li s3, SENTINEL
+                li s4, 0xdeadbeefdeadbeef
+                vsetivli zero, 2, e64, m1, ta, ma
+                \chk_m \op_lbl, CAUSE_ILLEGAL
+                li t0, SENTINEL
+                bne s3, t0, fail
+                bnez a6, fail              // mtinst == 0
+                li t0, MSTATUS_GVA_BIT
+                and t0, s8, t0
+                bnez t0, fail              // GVA == 0
+                srli t0, a7, 28
+                li t1, 4                   // 0x40000000 >> 28 == 4
+                beq t0, t1, fail           // mtval never exposes mc_tag_va
+                csrr t0, vstart
+                bnez t0, fail              // vstart == 0
+                csrr t0, vl
+                li t1, 2
+                bne t0, t1, fail           // vl preserved
+            .endr
+        .endr
+        // Verify data_buf was untouched by all trapping stores/AMOs/cbo.zero:
+        la t0, data_buf
+        ld t1, 0(t0)
+        li t2, 0x1122334455667788
+        bne t1, t2, fail
+
+        // Checked HLV/HSV in HS-mode and HU-mode (SPVP=0 and SPVP=1) with
+        // mstateen0.MT = 0 -> CAUSE_ILLEGAL (GVA = 0, mtinst = 0, mtval !=
+        // mc_tag_va); HLVX (with hstatus.MTAG_I = 0 and tagged pointer) and
+        // HLV with hstatus.MTAG_I = 1 -> unchecked, no trap; MTAG_I bits
+        // preserved across stateen traps (mtinst == 0)!
+        li t0, HSTATUS_HU_BIT | HSTATUS_HUPMM | HSTATUS_VUMT
+        csrw hstatus, t0
+        li t0, MSTATUS_MTAG_I
+        csrs mstatus, t0
+        .irp chk_m, check_hs, check_u
+            .irp op_lbl, insn_hlv, insn_hsv
+                li s3, SENTINEL
+                \chk_m \op_lbl, CAUSE_ILLEGAL
+                li t0, SENTINEL
+                bne s3, t0, fail
+                bnez a6, fail
+                li t0, MSTATUS_GVA_BIT
+                and t0, s8, t0
+                bnez t0, fail
+                srli t0, a7, 28
+                li t1, 4
+                beq t0, t1, fail
+            .endr
+        .endr
+        csrr t0, mstatus
+        li t1, MSTATUS_MTAG_I
+        and t0, t0, t1
+        beqz t0, fail              // mstatus.MTAG_I preserved across trap
+        csrc mstatus, t1
+        // HLVX tested BEFORE setting hstatus.MTAG_I (MTAG_I == 0):
+        check_hs insn_hlvx, 0
+        check_u  insn_hlvx, 0
+        li t0, HSTATUS_SPVP_BIT
+        csrs hstatus, t0
+        check_hs insn_hlv, CAUSE_ILLEGAL
+        check_u  insn_hlv, CAUSE_ILLEGAL
+        li t0, HSTATUS_MTAG_I
+        csrs hstatus, t0
+        li s3, SENTINEL
+        check_hs insn_hlv, 0
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+        li s3, SENTINEL
+        check_u  insn_hlv, 0
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+        csrw hstatus, zero
+
+        // Unchecked accesses under Bare (sp-based, CMOs, prefetch, vl=0,
+        // masked-off vector load) never trap even with mstateen0.MT = 0:
+        .irp chk_m, check_hs, check_u, check_vs, check_vu
+            li s3, SENTINEL
+            \chk_m insn_ld_sp, 0
+            li t0, 0x1122334455667788
+            bne s3, t0, fail
+            \chk_m insn_cmo_pref, 0
+            \chk_m insn_vle_vl0, 0
+            \chk_m insn_vle_masked_off, 0
+        .endr
+    .endr
+
+    // 5c. State (mstateen0.MT = 1, hstateen0.MT = 0):
+    //     - HS-mode and U-mode succeed on gentag, checktag, settag, checked ld/sd.
+    //     - HS-mode and HU-mode checked HLV/HSV succeed (V = 0: hstateen0
+    //       does not apply!).
+    //     - VS-mode gentag succeeds (reads henvmtagexclude*, HS-level state)!
+    //     - VS-mode checktag, settag, and checked loads/stores raise
+    //       CAUSE_VIRTUAL (22), GVA = 0, mtinst = 0, mtval != mc_tag_va.
+    //     - VU-mode gentag, checktag, settag, and checked loads/stores raise
+    //       CAUSE_VIRTUAL (22), GVA = 0, mtinst = 0, mtval != mc_tag_va.
+    csrw CSR_MSTATEEN0, s9
+    csrw CSR_HSTATEEN0, zero
+    csrw CSR_SVITTS, s7
+    csrw CSR_SVITTU, s7
+    li t0, 0x40000000
+    csrw CSR_VSVITTS, t0
+    csrw CSR_VSVITTU, t0
+
+    // HS-mode and U-mode succeed:
+    li s3, SENTINEL
+    check_hs insn_gentag, 0
+    li t0, (2 << 60)
+    bne s3, t0, fail
+    li s3, SENTINEL
+    check_u insn_gentag, 0
+    li t0, (3 << 60)
+    bne s3, t0, fail
+    .irp chk_m, check_hs, check_u
+        \chk_m insn_checktag, 0
+        \chk_m insn_settag, 0
+        li s4, 0x1122334455667788
+        \chk_m insn_sd, 0
+        li s3, SENTINEL
+        \chk_m insn_ld, 0
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+    .endr
+
+    // HS-mode and HU-mode checked HLV/HSV succeed when mstateen0.MT = 1,
+    // hstateen0.MT = 0 (map vsvitts/vsvittu to valid s7):
+    csrw CSR_VSVITTS, s7
+    csrw CSR_VSVITTU, s7
+    li t0, HSTATUS_HU_BIT | HSTATUS_HUPMM | HSTATUS_VUMT
+    csrw hstatus, t0
+    li s3, SENTINEL
+    check_hs insn_hlv, 0
+    li t0, 0x1122334455667788
+    bne s3, t0, fail
+    li s3, SENTINEL
+    check_u  insn_hlv, 0
+    li t0, 0x1122334455667788
+    bne s3, t0, fail
+    li s4, 0x1122334455667788
+    check_hs insn_hsv, 0
+    check_u  insn_hsv, 0
+    li t0, HSTATUS_SPVP_BIT
+    csrs hstatus, t0
+    li s3, SENTINEL
+    check_hs insn_hlv, 0
+    li t0, 0x1122334455667788
+    bne s3, t0, fail
+    li s3, SENTINEL
+    check_u  insn_hlv, 0
+    li t0, 0x1122334455667788
+    bne s3, t0, fail
+    csrw hstatus, zero
+
+    // Point VSVITTS/VSVITTU back to unmapped 0x40000000 for VS/VU virtual
+    // instruction checks:
+    li t0, 0x40000000
+    csrw CSR_VSVITTS, t0
+    csrw CSR_VSVITTU, t0
+
+    // VS-mode gentag succeeds (tag 4 from henvmtagexclude0), VU-mode gentag
+    // raises CAUSE_VIRTUAL:
+    li s3, SENTINEL
+    check_vs insn_gentag, 0
+    li t0, (4 << 60)
+    bne s3, t0, fail
+    li s3, SENTINEL
+    check_vu insn_gentag, CAUSE_VIRTUAL
+    li t0, SENTINEL
+    bne s3, t0, fail
+
+    // VS-mode and VU-mode checktag, settag, and checked loads/stores raise
+    // CAUSE_VIRTUAL (22):
+    .irp chk_m, check_vs, check_vu
+        .irp op_lbl, insn_checktag, insn_settag, insn_ld, insn_sd, insn_cld, insn_csd, insn_fld, insn_fsd, insn_lr, insn_sc_fail, insn_amo, insn_cbo_zero, insn_vle, insn_vse, insn_vleff, insn_vlse, insn_vluxei, insn_vlseg2, insn_vl1r, insn_vs1r, insn_vlm, insn_vsm
+            li s3, SENTINEL
+            li s4, 0xdeadbeefdeadbeef
+            vsetivli zero, 2, e64, m1, ta, ma
+            \chk_m \op_lbl, CAUSE_VIRTUAL
+            li t0, SENTINEL
+            bne s3, t0, fail
+            bnez a6, fail
+            li t0, MSTATUS_GVA_BIT
+            and t0, s8, t0
+            bnez t0, fail
+            srli t0, a7, 28
+            li t1, 4
+            beq t0, t1, fail
+            csrr t0, vstart
+            bnez t0, fail
+            csrr t0, vl
+            li t1, 2
+            bne t0, t1, fail
+        .endr
+        // Unchecked sp-based / CMO / prefetch / vl=0 still succeed at V=1:
+        li s3, SENTINEL
+        \chk_m insn_ld_sp, 0
+        li t0, 0x1122334455667788
+        bne s3, t0, fail
+        \chk_m insn_cmo_pref, 0
+        \chk_m insn_vle_vl0, 0
+    .endr
+
+    // 5d. Priority over Sdtrig mcontrol6 before-access address triggers
+    //     under Bare: stateen illegal/virtual-instruction (Table 17) beats
+    //     load/store address breakpoint (cause 3).
+    csrw tselect, zero
+    la t0, data_buf
+    csrw tdata2, t0
+    li t0, MCONTROL6_ALL_LDST
+    csrw tdata1, t0
+    // Confirm trigger is supported and fires when stateen allows MT:
+    csrr t1, tdata1
+    beqz t1, 2f
+    csrw CSR_VSVITTS, s7
+    csrw CSR_HSTATEEN0, s9
+    check_csr VS_MODE, insn_ld, CAUSE_BREAKPOINT
+    // Now block via hstateen0.MT = 0 -> CAUSE_VIRTUAL beats breakpoint:
+    csrw CSR_HSTATEEN0, zero
+    check_csr VS_MODE, insn_ld, CAUSE_VIRTUAL
+    check_csr VU_MODE, insn_sd, CAUSE_VIRTUAL
+    // Block via mstateen0.MT = 0 -> CAUSE_ILLEGAL beats breakpoint:
+    csrw CSR_MSTATEEN0, zero
+    check_csr HS_MODE, insn_ld, CAUSE_ILLEGAL
+    check_csr U_MODE, insn_sd, CAUSE_ILLEGAL
+    check_csr VS_MODE, insn_ld, CAUSE_ILLEGAL
+    csrw tdata1, zero
+2:
+    // 5e. Two-stage with vsatp = Bare and hgatp = Sv39x4 (all G-stage PTEs
+    //     zero/unmapped except code/data gigapage): with hstateen0.MT = 0,
+    //     VS/VU checked access raises CAUSE_VIRTUAL (mtval2 = 0, GVA = 0),
+    //     never walking G-stage for mc_tag_va (no load guest-page fault).
+    la t0, g_root_stateen
+    li t1, ((0x80000000 >> 12) << 10) | PTE_V | PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D
+    sd t1, 16(t0)          // GPA 0x80000000..0xBFFFFFFF mapped
+    srli t0, t0, 12
+    li t1, (8 << 60)       // HGATP_MODE_SV39X4
+    or t0, t0, t1
+    csrw hgatp, t0
+    hfence.gvma
+    csrw CSR_MSTATEEN0, s9
+    csrw CSR_HSTATEEN0, zero
+    li t0, 0x40000000      // unmapped GPA -> would raise load guest-page fault if walked
+    csrw CSR_VSVITTS, t0
+    csrw CSR_VSVITTU, t0
+    check_csr VS_MODE, insn_ld, CAUSE_VIRTUAL
+    bnez a5, fail          // mtval2 == 0
+    check_csr VU_MODE, insn_ld, CAUSE_VIRTUAL
+    bnez a5, fail
+    csrw hgatp, zero
+    hfence.gvma
+
+    // 5f. Tag7 (MT_MODE = 0b11), when supported (s6 != 0): verify high
+    //     exclusion mask and 8-bit tag checks also trap when MT = 0 and
+    //     succeed when MT = 1.
+    beqz s6, 3f
+    li t0, (MT_MODE_TAG7 << MT_MODE_SHIFT) | (PMM_PMLEN_7 << PMM_SHIFT)
+    csrw CSR_SENVCFG, t0
+    csrw CSR_MSTATEEN0, s9
+    csrw CSR_HSTATEEN0, zero
+    li s3, SENTINEL
+    check_csr VU_MODE, insn_gentag, CAUSE_VIRTUAL
+    li t0, SENTINEL
+    bne s3, t0, fail
+    check_csr VU_MODE, insn_checktag, CAUSE_VIRTUAL
+    li s3, SENTINEL
+    check_csr VU_MODE, insn_ld, CAUSE_VIRTUAL
+    li t0, SENTINEL
+    bne s3, t0, fail
+    csrw CSR_MSTATEEN0, zero
+    li s3, SENTINEL
+    check_csr U_MODE, insn_gentag, CAUSE_ILLEGAL
+    li t0, SENTINEL
+    bne s3, t0, fail
+    check_csr U_MODE, insn_settag, CAUSE_ILLEGAL
+3:
+    // Clean up CSRs modified in section 5.
+    li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT)
+    csrc CSR_MSECCFG, t0
+    csrw CSR_MENVCFG, zero
+    csrw CSR_SENVCFG, zero
+    csrw CSR_HENVCFG, zero
+    csrw CSR_HSTATEEN0, zero
+    li t0, MSTATUS_FS | MSTATUS_VS
+    csrc CSR_VSSTATUS, t0
+    csrc mstatus, t0
+
     csrw mtvec, s10
 pass:
     csrw CSR_MSTATEEN0, zero
@@ -374,6 +893,8 @@ pass_early:
     li a0, 0
     ret
 fail:
+    li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT)
+    csrc CSR_MSECCFG, t0
     csrw mtvec, s10
 fail_early:
     csrw CSR_MSTATEEN0, zero
@@ -401,6 +922,219 @@ write_csr_\csr:
     csrw \csr, t2
     ebreak
 .endr
+
+// Section 5 instruction snippets executed via check_csr (a1 = tagged
+// data_buf pointer, s3 = destination canary, s4 = store payload).
+insn_gentag:
+    gentag 19              // s3
+    ebreak
+insn_addtag:
+    addtag 19, 11, 1       // addtag s3, a1, 1
+    ebreak
+insn_checktag:
+    checktag 11, 0         // checktag a1, 0
+    ebreak
+insn_settag:
+    settag 11, 0           // settag a1, 0
+    ebreak
+insn_ld:
+    ld s3, 0(a1)
+    ebreak
+insn_sd:
+    sd s4, 0(a1)
+    ebreak
+.option push
+.option rvc
+insn_cld:
+    mv a3, s3
+    c.ld a3, 0(a1)         // 16-bit compressed checked load
+    mv s3, a3
+    ebreak
+insn_csd:
+    mv a2, s4
+    c.sd a2, 0(a1)         // 16-bit compressed checked store
+    ebreak
+.option pop
+insn_fld:
+    fmv.d.x fa0, s3
+    fld fa0, 0(a1)
+    fmv.x.d s3, fa0
+    ebreak
+insn_fsd:
+    fmv.d.x fa0, s4
+    fsd fa0, 0(a1)
+    ebreak
+insn_lr:
+    lr.d s3, (a1)
+    ebreak
+insn_sc_fail:
+    sc.d s3, s4, (a1)      // no reservation; s3 stays SENTINEL on trap
+    ebreak
+insn_amo:
+    amoadd.d s3, s4, (a1)
+    ebreak
+insn_cbo_zero:
+    cbo_zero 11            // a1
+    ebreak
+insn_vle:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.x v8, s3
+    vle64.v v8, (a1)
+    vmv.x.s s3, v8
+    ebreak
+insn_vse:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.x v8, s4
+    vse64.v v8, (a1)
+    ebreak
+insn_vleff:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.x v8, s3
+    vle64ff.v v8, (a1)
+    vmv.x.s s3, v8
+    ebreak
+insn_vlse:
+    vsetivli t3, 2, e64, m1, ta, ma
+    li a2, 8
+    vmv.v.x v8, s3
+    vlse64.v v8, (a1), a2
+    vmv.x.s s3, v8
+    ebreak
+insn_vluxei:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.i v10, 0
+    vmv.v.x v8, s3
+    vluxei64.v v8, (a1), v10
+    vmv.x.s s3, v8
+    ebreak
+insn_vlseg2:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.x v8, s3
+    vlseg2e64.v v8, (a1)
+    vmv.x.s s3, v8
+    ebreak
+insn_vl1r:
+    vmv.v.x v8, s3
+    vl1re64.v v8, (a1)
+    vmv.x.s s3, v8
+    ebreak
+insn_vs1r:
+    vmv.v.x v8, s4
+    vs1r.v v8, (a1)
+    ebreak
+insn_vlm:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.x v8, s3
+    vlm.v v8, (a1)
+    vmv.x.s s3, v8
+    ebreak
+insn_vsm:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.x v8, s4
+    vsm.v v8, (a1)
+    ebreak
+insn_hlv:
+    hlv.d s3, (a1)
+    ebreak
+insn_hsv:
+    hsv.d s4, (a1)
+    ebreak
+insn_hlvx:
+    // HLVX.* is exempt from pointer masking as well as memory tagging;
+    // run with hstatus.MTAG_I = 0, mstateen0.MT = 0, and unmapped vsvittu.
+    la t3, insn_ebreak_only
+    hlvx.wu t4, (t3)
+    ebreak
+.p2align 2
+insn_ebreak_only:
+    .4byte 0x00100073
+insn_ld_sp:
+    mv a2, sp
+    mv sp, a1
+    ld s3, 0(sp)
+    mv sp, a2
+    ebreak
+insn_cmo_pref:
+    cbo_clean 11
+    cbo_flush 11
+    cbo_inval 11
+    prefetch_r 0, 11
+    ebreak
+insn_vle_vl0:
+    vsetivli zero, 0, e64, m1, ta, ma
+    vle64.v v8, (a1)
+    ebreak
+insn_vle_masked_off:
+    vsetivli t3, 2, e64, m1, ta, ma
+    vmv.v.i v0, 0
+    vle64.v v8, (a1), v0.t
+    ebreak
+
+// Trap handler for section 5: handles 16-bit and 32-bit trapping
+// instructions, distinguishes ebreak from hardware address triggers by
+// checking whether the instruction at mepc is ebreak / c.ebreak, and
+// records mcause in s2, mstatus in s8, mtinst in a6, mtval in a7, and
+// mtval2 in a5.
+.p2align 6
+record_trap_insn:
+    csrr t0, mcause
+    li t1, CAUSE_BREAKPOINT
+    bne t0, t1, 2f
+    // Distinguish ebreak (end of snippet) from an mcontrol6 breakpoint.
+    csrr t1, mepc
+    lhu t1, 0(t1)
+    li t3, 0x9002          // c.ebreak
+    beq t1, t3, 1f
+    li t3, 0x0073          // low half of ebreak (0x00100073)
+    bne t1, t3, 2f
+    csrr t1, mepc
+    lwu t1, 0(t1)
+    li t3, 0x00100073
+    beq t1, t3, 1f
+2:
+    li t1, CAUSE_ILLEGAL
+    beq t0, t1, 4f
+    li t1, CAUSE_VIRTUAL
+    beq t0, t1, 4f
+    li t1, CAUSE_BREAKPOINT
+    bne t0, t1, 3f
+4:
+    bnez s2, 3f
+    mv s2, t0
+    csrr s8, mstatus
+    csrr a6, CSR_MTINST
+    csrr a7, mtval
+    csrr a5, CSR_MTVAL2
+    // Advance mepc by 2 bytes for RVC or 4 bytes for 32-bit instructions;
+    // on a breakpoint in insn_ld, return straight to M-mode so the trigger
+    // does not fire repeatedly.
+    li t1, CAUSE_BREAKPOINT
+    beq t0, t1, 1f
+    csrr t0, mepc
+    lhu t1, 0(t0)
+    andi t1, t1, 3
+    li t3, 3
+    addi t0, t0, 2
+    bne t1, t3, 5f
+    addi t0, t0, 2
+5:
+    csrw mepc, t0
+    mret
+1:
+    li t0, MSTATUS_MPP
+    csrs mstatus, t0
+    li t0, MSTATUS_MPV
+    csrc mstatus, t0
+    csrw mepc, s5
+    mret
+3:
+    li t0, MSTATUS_MPP
+    csrs mstatus, t0
+    li t0, MSTATUS_MPV
+    csrc mstatus, t0
+    la t0, fail
+    csrw mepc, t0
+    mret
 
 // Trap handler: record an illegal or virtual instruction exception in s2
 // and skip the instruction, in the same mode; return to M-mode at s5 after
@@ -470,4 +1204,12 @@ known_h:
     .dword 0, 0, 0, 0
 known_vs:
     .dword 0, 0, 0, 0
+.p2align 12
+data_buf:
+    .fill 4096, 1, 0
+tag_buf:
+    .fill 8192, 1, 0
+.p2align 14
+g_root_stateen:
+    .fill 16384, 1, 0
 #endif

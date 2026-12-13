@@ -80,7 +80,9 @@ register zimt_code_exempt : bool = false
 // The S-level and H-level CSRs below (senvmtagexclude*, henvmtagexclude*,
 // svitts, svittu, vsvitts and vsvittu) are gated by mstateen0.MT and
 // hstateen0.MT ("Accessibility of Zimt CSRs", "Accessibility of Svatag
-// CSRs"): see stateen_access_checks.sail, which lists these addresses too.
+// CSRs"): see stateen_access_checks.sail for explicit CSR accesses and
+// zimt_tag_ops.sail for instructions that implicitly read them (gentag,
+// checktag, settag, and checked regular loads/stores; issue #141).
 // The position of the MT bit is a placeholder as well (stateen_regs.sail).
 
 // ---------------------------------------------------------------------

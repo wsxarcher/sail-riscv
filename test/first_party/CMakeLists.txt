@@ -164,6 +164,7 @@ add_first_party_experimental_override_test("test_zimt_vitt_amo.S" "zimt_vitt_amo
 add_first_party_experimental_test("test_zimt_regular.S")
 add_first_party_experimental_override_test("test_zimt_settag.S" "zimt_settag.json")
 add_first_party_experimental_test("test_zimt_stateen.S")
+add_first_party_experimental_override_test("test_zimt_ssstateen.S" "zimt_ssstateen.json")
 
 add_first_party_test_with_config("test_tval_truncate_invalid_physaddr.S" "rv64gcvh_zfbfmin" 64 "tval_truncate_invalid_physaddr.json")
 

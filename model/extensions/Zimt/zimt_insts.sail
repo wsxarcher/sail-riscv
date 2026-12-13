@@ -109,6 +109,10 @@ function clause execute GENTAG(rd) = {
     X(rd) = zeros();
     return RETIRE_SUCCESS
   };
+  match zimt_check_gentag_stateen(cur_privilege) {
+    Some(e) => return e,
+    None()  => (),
+  };
   let w = enabled_pointer_tag_width(mode);
   let tag = zimt_generate_tag(get_mtag_exclusion_mask(cur_privilege), w);
   X(rd) = insert_pointer_tag(zeros(), to_bits(7, tag), w);
@@ -141,6 +145,10 @@ function clause execute SETTAG(imm, rs1) = {
     // No tag table (Svatag/Smvatag not enabled for this privilege).
     None() => return memory_exception(E_SAMO_Access_Fault(), raw, default_access_info(Store(Tag))),
   };
+  match zimt_check_vitt_stateen(cur_privilege, cur_privilege) {
+    Some(e) => return e,
+    None()  => (),
+  };
   // Strip the pointer tag via the pointer-masking transform; the
   // first chunk is at the 16-byte aligned address.
   let va = bits_of(transform_effective_address(Virtaddr(raw), default_access_info(Store(Data))));
@@ -170,6 +178,10 @@ function clause execute CHECKTAG(imm, rs1) = {
   let vitt : xlenbits = match get_vitt_base(cur_privilege) {
     Some(base) => base,
     None() => return memory_exception(E_Load_Access_Fault(), raw, default_access_info(Load(Tag))),
+  };
+  match zimt_check_vitt_stateen(cur_privilege, cur_privilege) {
+    Some(e) => return e,
+    None()  => (),
   };
   let va = bits_of(transform_effective_address(Virtaddr(raw), default_access_info(Load(Data))));
   // checktag checks whole chunks: chunk_count + 1 chunks of 16 bytes

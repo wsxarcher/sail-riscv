@@ -244,6 +244,54 @@ function zimt_regular_access(access : MemoryAccessType(mem_payload)) -> bool =
   }
 
 // ---------------------------------------------------------------------
+// Stateen gating of instructions that implicitly read Zimt/Svatag CSRs
+// (Privileged ISA §4.1; riscv-memory-tagging issue #141).
+//
+// When mstateen0.MT = 0 or hstateen0.MT = 0 blocks a mode's access to
+// senvmtagexclude0/1, henvmtagexclude0/1, svitts, svittu, vsvitts or
+// vsvittu, any non-CSR instruction executed in that mode that implicitly
+// reads one of those blocked CSRs raises an illegal-instruction exception
+// (mstateen0.MT = 0) or a virtual-instruction exception (V = 1 with
+// hstateen0.MT = 0 and mstateen0.MT = 1 or Smstateen absent). M-mode
+// execution (including MPRV = 1 and M-mode HLV*/HSV*) is never restricted.
+//
+// * gentag reads mmtagexclude1:0 in M-mode and menvmtagexclude1:0 in
+//   S/HS-mode (both M-level, never gated); senvmtagexclude1:0 in U/HU-mode
+//   and henvmtagexclude1:0 in VS-mode (gated below M-mode by mstateen0.MT);
+//   and senvmtagexclude1:0 in VU-mode (gated by mstateen0.MT and
+//   hstateen0.MT).
+// * checktag, settag and checked regular loads/stores read svitts, svittu,
+//   vsvitts or vsvittu for vitt_priv != Machine: gated below M-mode by
+//   mstateen0.MT, and at V = 1 (VS/VU execution) by hstateen0.MT (HS/HU
+//   execution of HLV*/HSV* runs at V = 0, so hstateen0.MT does not apply).
+
+function zimt_check_gentag_stateen(priv : Privilege) -> option(ExecutionResult) =
+  match priv {
+    Machine           => None(),
+    Supervisor        => None(),
+    User              => if not(is_mt_enabled_by_mstateen0()) then Some(Illegal_Instruction()) else None(),
+    VirtualSupervisor => if not(is_mt_enabled_by_mstateen0()) then Some(Illegal_Instruction()) else None(),
+    VirtualUser       => if not(is_mt_enabled_by_mstateen0()) then Some(Illegal_Instruction())
+                         else if not(is_mt_enabled_by_hstateen0()) then Some(Virtual_Instruction())
+                         else None(),
+  }
+
+function zimt_check_vitt_stateen(exec_priv : Privilege, vitt_priv : Privilege) -> option(ExecutionResult) = {
+  if vitt_priv == Machine then return None();
+  match exec_priv {
+    Machine           => None(),
+    Supervisor        => if not(is_mt_enabled_by_mstateen0()) then Some(Illegal_Instruction()) else None(),
+    User              => if not(is_mt_enabled_by_mstateen0()) then Some(Illegal_Instruction()) else None(),
+    VirtualSupervisor => if not(is_mt_enabled_by_mstateen0()) then Some(Illegal_Instruction())
+                         else if not(is_mt_enabled_by_hstateen0()) then Some(Virtual_Instruction())
+                         else None(),
+    VirtualUser       => if not(is_mt_enabled_by_mstateen0()) then Some(Illegal_Instruction())
+                         else if not(is_mt_enabled_by_hstateen0()) then Some(Virtual_Instruction())
+                         else None(),
+  }
+}
+
+// ---------------------------------------------------------------------
 // Protection of tag storage (Svatag).
 //
 // "Hart must raise access faults on regular loads and stores to virtual
@@ -319,6 +367,12 @@ function zimt_vitt_overlap((start, size) : (xlenbits, xlenbits), va : xlenbits, 
 // checked, see zimt_implicit_check).
 function zimt_vitt_protected(vaddr, width, access, access_info) = {
   if not(currentlyEnabled(Ext_Zimt)) | not(zimt_regular_access(access)) then return false;
+  // Checked accesses (and settag) already trap via zimt_check_vitt_stateen
+  // before reaching here. For unchecked regular accesses when [mh]stateen0.MT
+  // blocks the VITT CSR of eff_privilege for cur_privilege, do not consult
+  // that blocked CSR to raise VITT-range access faults (doing so would leak
+  // its value; see riscv-memory-tagging issue #141).
+  if is_some(zimt_check_vitt_stateen(cur_privilege, access_info.eff_privilege)) then return false;
   let va = bits_of(vaddr);
   let to_page_end : int = 2 ^ pagesize_bits - unsigned(va[pagesize_bits - 1 .. 0]);
   match zimt_vitt_range(access_info.eff_privilege, zimt_access_env_mt_mode(access_info)) {
@@ -406,6 +460,21 @@ function zimt_implicit_check(base, raw_addr, vaddr, width, access, access_info, 
     // No tag table available for this privilege: no checked accesses.
     None()  => return None(),
   };
+  let first_stage_paging : bool = if privLevel_is_virtual(eff_priv)
+    then vsatp_mode() != Bare
+    else satp_mode(eff_priv) != Bare;
+  // Without first-stage paging, every data page is a tagged-data page, so
+  // this access is unconditionally checked and reads the VITT CSR before
+  // any memory trigger or data access check (Privileged ISA Table 17).
+  // With first-stage paging, whether the access is checked depends on
+  // PTE.MTAG from translateAddr below, so triggers, pre-translation
+  // alignment checks, and data translation faults precede the stateen check.
+  if not(first_stage_paging) then {
+    match zimt_check_vitt_stateen(cur_privilege, eff_priv) {
+      Some(e) => return Some(e),
+      None()  => (),
+    };
+  };
   // Load/store address breakpoints have higher priority than the
   // exceptions of the memory accesses of the instruction, so the
   // triggers of the data access are matched before its pages are
@@ -419,9 +488,6 @@ function zimt_implicit_check(base, raw_addr, vaddr, width, access, access_info, 
   let expected = mc_tag_of_pointer_tag(extract_pointer_tag(raw_addr, w), mode);
   let va = bits_of(vaddr);
   let last = va + to_bits(xlen, width - 1);
-  let first_stage_paging : bool = if privLevel_is_virtual(eff_priv)
-    then vsatp_mode() != Bare
-    else satp_mode(eff_priv) != Bare;
   if not(first_stage_paging) then return zimt_check_chunks(vitt, va, last, expected, mode, access_info);
 
   // A misaligned exception (with the setting of LR/SC for them) comes
@@ -459,6 +525,13 @@ function zimt_implicit_check(base, raw_addr, vaddr, width, access, access_info, 
     };
   let (page0, page1) = if page1_first then (other_page, first_page) else (first_page, other_page);
   if not(zimt_tagged_data_page(page0, eff_priv) | zimt_tagged_data_page(page1, eff_priv)) then return None();
+  // Once first-stage translation establishes that the access targets a
+  // tagged-data page (so it is a checked access), reading a stateen-blocked
+  // VITT CSR traps before any tag load or xtval = mc_tag_va reporting.
+  match zimt_check_vitt_stateen(cur_privilege, eff_priv) {
+    Some(e) => return Some(e),
+    None()  => (),
+  };
   if not(zimt_supervisor_to_user(page0, eff_priv)) then {
     match zimt_check_chunks(vitt, va, va1_raw - 1, expected, mode, access_info) {
       Some(e) => return Some(e),
