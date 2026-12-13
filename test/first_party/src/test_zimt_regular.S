@@ -507,15 +507,48 @@ main:
     peek 144
     li t5, 0x0000000600000005
     bne t4, t5, fail
-    //    c. the fault-only-first vle32ff.v does not trap, but sets vl to
-    //       4; with element 0 mismatching, it traps (vstart = 0),
+    //    c. fault-only-first loads (issue #134): on element i > 0, a tag
+    //       mismatch suppresses the trap, trims vl to i (4) (also when
+    //       entered with vstart = 4), commits elements 0..3 and preserves
+    //       elements >= 4 under tu; on element 0, it traps with vstart = 0,
+    //       vl unmodified and vd untouched; masked-off elements perform
+    //       neither memory accesses nor tag checks (even at element 0 or
+    //       past a matching range), while an active element i > 0 after a
+    //       masked-off element 0 (including i = 1) still trims vl = i; for
+    //       segment fault-only-first loads (vlseg4e64ff.v), a mismatch in
+    //       segment 0 traps (vl unmodified), and in segment 1 (at field 0
+    //       or field 1) trims vl to 1 without accessing or triggering on
+    //       later fields of segment 1,
+    vsetivli t0, 8, e32, m2, tu, mu
+    vmv.v.i v2, -1
     clear_trap
     vle32ff.v v2, (t1)
     expect_none
     csrr t4, vl
     li t5, 4
     bne t4, t5, fail
-    vsetivli t0, 8, e32, m2, ta, ma
+    vmv.x.s t4, v2
+    li t5, 10
+    bne t4, t5, fail
+    vsetivli t0, 8, e32, m2, tu, mu
+    vslidedown.vi v4, v2, 3
+    vmv.x.s t4, v4
+    li t5, 13
+    bne t4, t5, fail
+    vslidedown.vi v4, v2, 4
+    vmv.x.s t4, v4
+    li t5, -1
+    bne t4, t5, fail
+    li t2, 4
+    csrw vstart, t2
+    clear_trap
+    vle32ff.v v2, (t1)
+    expect_none
+    csrr t4, vl
+    li t5, 4
+    bne t4, t5, fail
+    vsetivli t0, 8, e32, m2, tu, mu
+    vmv.v.i v2, -1
     ptr t1, 128, 6
     clear_trap
     vle32ff.v v2, (t1)
@@ -523,6 +556,110 @@ main:
     csrr t4, vl
     li t5, 8
     bne t4, t5, fail
+    vmv.x.s t4, v2
+    li t5, -1
+    bne t4, t5, fail
+    ptr t1, 128, 5
+    vmv.v.i v0, 15
+    clear_trap
+    vle32ff.v v2, (t1), v0.t
+    expect_none
+    csrr t4, vl
+    li t5, 8
+    bne t4, t5, fail
+    vmv.v.i v2, -1
+    ptr t1, 140, 6
+    li t2, 0x0E
+    vmv.s.x v0, t2
+    clear_trap
+    vle32ff.v v2, (t1), v0.t
+    expect_none
+    csrr t4, vl
+    li t5, 8
+    bne t4, t5, fail
+    vmv.x.s t4, v2
+    li t5, -1
+    bne t4, t5, fail
+    vslidedown.vi v4, v2, 1
+    vmv.x.s t4, v4
+    li t5, 5
+    bne t4, t5, fail
+    li t2, 0x3E
+    vmv.s.x v0, t2
+    clear_trap
+    vle32ff.v v2, (t1), v0.t
+    expect_none
+    csrr t4, vl
+    li t5, 5
+    bne t4, t5, fail
+    vsetivli t0, 8, e32, m2, tu, mu
+    ptr t1, 140, 5
+    li t2, 0x06
+    vmv.s.x v0, t2
+    clear_trap
+    vle32ff.v v2, (t1), v0.t
+    expect_none
+    csrr t4, vl
+    li t5, 1
+    bne t4, t5, fail
+    vsetivli t0, 2, e64, m1, tu, mu
+    ptr t1, 128, 5
+    clear_trap
+    vlseg4e64ff.v v8, (t1)
+    expect_swcheck 0
+    csrr t4, vl
+    li t5, 2
+    bne t4, t5, fail
+    li t2, 0x1122334455667788
+    poke 112, t2
+    poke 160, t2
+    vmv.v.i v8, -1
+    vmv.v.i v9, -1
+    vmv.v.i v10, -1
+    vmv.v.i v11, -1
+    ptr t1, 112, 5
+    csrsi mstatus, MSTATUS_MIE
+    csrw tselect, zero
+    arm MCONTROL6_M_LOAD, 160
+    clear_trap
+    vlseg4e64ff.v v8, (t1)
+    disarm
+    csrci mstatus, MSTATUS_MIE
+    expect_none
+    csrr t4, vl
+    li t5, 1
+    bne t4, t5, fail
+    vmv.x.s t4, v8
+    bne t4, t2, fail
+    vsetivli t0, 2, e64, m1, tu, mu
+    vslidedown.vi v12, v10, 1
+    vmv.x.s t4, v12
+    li t5, -1
+    bne t4, t5, fail
+    set_tags 96, 5, 0
+    poke 104, t2
+    vmv.v.i v8, -1
+    vmv.v.i v9, -1
+    vmv.v.i v10, -1
+    vmv.v.i v11, -1
+    ptr t1, 104, 5
+    clear_trap
+    vlseg4e64ff.v v8, (t1)
+    expect_none
+    csrr t4, vl
+    li t5, 1
+    bne t4, t5, fail
+    vsetivli t0, 2, e64, m1, tu, mu
+    vslidedown.vi v12, v8, 1
+    vmv.x.s t4, v12
+    li t5, 0x0000000D0000000C
+    bne t4, t5, fail
+    vslidedown.vi v12, v11, 1
+    vmv.x.s t4, v12
+    li t5, -1
+    bne t4, t5, fail
+    set_tags 96, 7, 0
+    vsetivli t0, 8, e32, m2, ta, ma
     //    d. a strided load with stride 16 traps at element 1 (chunk 9),
     ptr t1, 128, 5
     li t2, 16
@@ -554,8 +691,12 @@ main:
     clear_trap
     vlm.v v2, (t1)
     expect_swcheck 0
-    //    i. with the tag table in unmapped memory, a vector load raises a
-    //       load access fault at the tag address of element 0,
+    //    i. with the tag table in unmapped memory, a vector load (and
+    //       vle32ff.v at element 0) raises a load access fault at the tag
+    //       address of element 0 (vl and vd unmodified); when element 0's
+    //       tag byte is at the last byte of RAM (0xFFFFFFFF) and element
+    //       1's is unmapped (0x100000000), vle64ff.v suppresses the load
+    //       tag fault and trims vl to 1,
     li t0, UNMAPPED_TAG_TABLE
     csrw CSR_MVITT, t0
     ptr t1, 128, 5
@@ -563,6 +704,60 @@ main:
     vle32.v v2, (t1)
     csrw CSR_MVITT, s8
     expect_tag_fault 128, 0
+    vsetivli t0, 8, e32, m2, tu, mu
+    vmv.v.i v2, -1
+    li t0, UNMAPPED_TAG_TABLE
+    csrw CSR_MVITT, t0
+    clear_trap
+    vle32ff.v v2, (t1)
+    csrw CSR_MVITT, s8
+    expect_tag_fault 128, 0
+    csrr t4, vl
+    li t5, 8
+    bne t4, t5, fail
+    vmv.x.s t4, v2
+    li t5, -1
+    bne t4, t5, fail
+    li sp, 0xFFFFFFFF
+    li t2, 0x55
+    sb t2, 0(sp)
+    li sp, 0x9001FFF8
+    li t2, 0xCAFEBABE12345678
+    sd t2, 0(sp)
+    mv sp, s7
+    li t0, 0xFB7FF000
+    csrw CSR_MVITT, t0
+    vsetivli t0, 2, e64, m1, tu, mu
+    vmv.v.i v2, -1
+    li t1, 0x9001FFF8 | (5 << 60)
+    clear_trap
+    vle64.v v2, (t1)
+    csrw CSR_MVITT, s8
+    li t6, CAUSE_LOAD_ACCESS
+    bne s2, t6, fail
+    li t6, 0x100000000
+    bne s3, t6, fail
+    li t6, 1
+    bne s4, t6, fail
+    bnez s9, fail
+    li t0, 0xFB7FF000
+    csrw CSR_MVITT, t0
+    vmv.v.i v2, -1
+    clear_trap
+    vle64ff.v v2, (t1)
+    csrw CSR_MVITT, s8
+    expect_none
+    csrr t4, vl
+    li t5, 1
+    bne t4, t5, fail
+    vmv.x.s t4, v2
+    bne t4, t2, fail
+    vsetivli t0, 2, e64, m1, tu, mu
+    vslidedown.vi v4, v2, 1
+    vmv.x.s t4, v4
+    li t5, -1
+    bne t4, t5, fail
+    vsetivli t0, 8, e32, m2, ta, ma
     //    j. whole-register loads and stores (VLEN >= 256 reaches chunk 9):
     //       vl1re32.v traps at element 4, vs1r.v at byte element 16.
     csrr t4, vlenb
@@ -722,6 +917,15 @@ main:
     vle32ff.v v2, (t1)
     disarm
     expect_breakpoint 128, 0
+    csrr t4, vl
+    li t5, 8
+    bne t4, t5, fail
+    ptr t1, 128, 5
+    arm MCONTROL6_M_LOAD, 144
+    clear_trap
+    vle32ff.v v2, (t1)
+    disarm
+    expect_breakpoint 144, 4
     csrr t4, vl
     li t5, 8
     bne t4, t5, fail

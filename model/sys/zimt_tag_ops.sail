@@ -375,9 +375,14 @@ function zimt_vitt_protected(vaddr, width, access, access_info) = {
 // vsvitts or vsvittu as the tag table, two-stage translation and GVA).
 // With first-stage paging, an LR/SC or AMO over two pages is not checked:
 // the model never splits it, and it faults without accessing memory.
-// A vector instruction checks each element access, in element order, so
-// a mismatch or tag load fault traps with vstart at that element, or
-// trims vl at an element after the first one of a fault-only-first load.
+// A vector instruction checks each active element (or segment field)
+// access in order: a data address trigger fires before the tag check
+// (taking a breakpoint with vstart = i even on fault-only-first loads),
+// while a tag mismatch or tag-load fault traps with vstart = i, except on
+// fault-only-first loads where element 0 traps (vl unmodified) and element
+// i > 0 suppresses the trap and trims vl = i; inactive (masked-off,
+// prestart, or tail) elements perform neither memory accesses nor tag
+// checks (riscv-memory-tagging issue #134).
 //
 // The val declaration (with the type) is in vmem_utils.sail, where
 // vmem_read_explicit/vmem_write_explicit invoke this hook; the AMOs and

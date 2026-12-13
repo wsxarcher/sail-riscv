@@ -147,24 +147,26 @@ function clause execute VLSEGFFTYPE(nf, vm, rs1, width, vd) = {
     if not(trimmed) then {
       if mask[i] == 0b1 then { // active segments
         foreach (j from 0 to (nf - 1)) {
-          let elem_offset = (i * nf + j) * load_width_bytes;
-          match vmem_read(rs1, to_bits_unsafe(xlen, elem_offset), load_width_bytes, Load(Vector), false, false, false) {
-            Ok(elem) => write_single_element(load_width_bytes * 8, i, vregidx_offset(vd, to_bits_unsafe(5, j * EMUL_reg)), elem),
-            // NOTE: A debug trigger on an element after the first is taken instead
-            // of trimming vl, as recommended by a non-normative note in the spec
-            // (otherwise the event might be lost). This may need a config option
-            // in the future. If vl is trimmed instead, the trigger's match_info
-            // must be cleared too, otherwise the next step still sees it.
-            Err(PendingTrigger(pti)) => {
-              set_vstart(to_bits(i));
-              return PendingTrigger(pti)
-            },
-            Err(e)   => if i == 0 then return e
-                        else {
-                          vl = to_bits(i);
-                          csr_write_callback(csr_name_map("vl"), zero_extend(vl));
-                          trimmed = true
-                        },
+          if not(trimmed) then {
+            let elem_offset = (i * nf + j) * load_width_bytes;
+            match vmem_read(rs1, to_bits_unsafe(xlen, elem_offset), load_width_bytes, Load(Vector), false, false, false) {
+              Ok(elem) => write_single_element(load_width_bytes * 8, i, vregidx_offset(vd, to_bits_unsafe(5, j * EMUL_reg)), elem),
+              // NOTE: A debug trigger on an element after the first is taken instead
+              // of trimming vl, as recommended by a non-normative note in the spec
+              // (otherwise the event might be lost). This may need a config option
+              // in the future. If vl is trimmed instead, the trigger's match_info
+              // must be cleared too, otherwise the next step still sees it.
+              Err(PendingTrigger(pti)) => {
+                set_vstart(to_bits(i));
+                return PendingTrigger(pti)
+              },
+              Err(e)   => if i == 0 then return e
+                          else {
+                            vl = to_bits(i);
+                            csr_write_callback(csr_name_map("vl"), zero_extend(vl));
+                            trimmed = true
+                          },
+            }
           }
         }
       } else { // prestart, masked or tail segments

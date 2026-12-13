@@ -218,6 +218,60 @@ main:
     mprv_vs
     cbo_zero 25
     expect_trap CAUSE_LOAD_GUEST_PAGE_FAULT, t3, t6, 1
+    //    e. fault-only-first vector loads at effective privilege VS (issue
+    //       #134): element 0 load-tag guest-page fault traps with vl
+    //       unmodified; when element 0's tag byte is at the last byte of
+    //       mapped gigapage 2 (0xBFFFFFFF) and element 1's is in unmapped
+    //       gigapage 3 (0xC0000000), vle64.v traps at element 1 while
+    //       vle64ff.v suppresses the guest-page fault and trims vl to 1.
+    li t5, MSTATUS_VS
+    csrs mstatus, t5
+    vsetivli t5, 2, e64, m1, tu, mu
+    vmv.v.i v2, -1
+    li s2, 0
+    li s4, -1
+    mprv_vs
+    vle64ff.v v2, (t0)
+    expect_trap CAUSE_LOAD_GUEST_PAGE_FAULT, t3, t6, 1
+    csrr t5, vl
+    li s9, 2
+    bne t5, s9, fail
+    csrr t5, vstart
+    bnez t5, fail
+    vmv.x.s t5, v2
+    li s9, -1
+    bne t5, s9, fail
+    li t5, 0xBFFFFFFF
+    li s9, 0x55
+    sb s9, 0(t5)
+    li t5, 0x9001FFF8
+    li a2, 0x445566778899AABB
+    sd a2, 0(t5)
+    li t5, 0xBB7FF000
+    csrw CSR_VSVITTS, t5
+    li a3, 0x9001FFF8 | (5 << 60)
+    li t3, 0xC0000000
+    srli t6, t3, 2
+    vmv.v.i v2, -1
+    li s2, 0
+    li s4, -1
+    mprv_vs
+    vle64.v v2, (a3)
+    expect_trap CAUSE_LOAD_GUEST_PAGE_FAULT, t3, t6, 1
+    csrr t5, vstart
+    li s9, 1
+    bne t5, s9, fail
+    csrw vstart, zero
+    vmv.v.i v2, -1
+    li s2, 0
+    mprv_vs
+    vle64ff.v v2, (a3)
+    bnez s2, fail
+    csrr t5, vl
+    li s9, 1
+    bne t5, s9, fail
+    vmv.x.s t5, v2
+    bne t5, a2, fail
 
     li t0, MSTATUS_MPRV
     csrc mstatus, t0
@@ -234,7 +288,7 @@ fail:
     ret
 
 cleanup:
-    li t0, MSTATUS_MPRV
+    li t0, MSTATUS_MPRV | MSTATUS_VS
     csrc mstatus, t0
     csrw hgatp, zero
     hfence.gvma

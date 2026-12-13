@@ -1288,6 +1288,134 @@ main:
     la t0, page_a
     sd zero, 0(t0)
 
+    //     Fault-only-first vector loads under Sv39 (issue #134): on a
+    //     tagged-data page, element 0 tag mismatch or load-tag page fault
+    //     traps with vl unmodified, while element i > 0 tag mismatch or
+    //     load-tag page fault suppresses the trap and trims vl = i.
+    la t0, page_a
+    li t2, 0x1111111111111111
+    sd t2, 0(t0)
+    li t2, 0x2222222222222222
+    sd t2, 8(t0)
+    set_tag tag_s, VA_A, 5
+    set_tag tag_s, (VA_A + 0x10), 0
+    vsetivli t0, 4, e64, m1, tu, mu
+    vmv.v.i v2, -1
+    ptr t1, VA_A, 6
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    vle64ff.v v2, (t1)
+    mprv_off
+    expect_swcheck 0
+    csrr t4, vl
+    li t5, 4
+    bne t4, t5, fail
+    csrr t4, vstart
+    bnez t4, fail
+    vmv.x.s t4, v2
+    li t5, -1
+    bne t4, t5, fail
+    ptr t1, VA_A, 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    vle64ff.v v2, (t1)
+    mprv_off
+    expect_none
+    csrr t4, vl
+    li t5, 2
+    bne t4, t5, fail
+    vmv.x.s t4, v2
+    li t5, 0x1111111111111111
+    bne t4, t5, fail
+    vsetivli t0, 4, e64, m1, tu, mu
+    vslidedown.vi v4, v2, 2
+    vmv.x.s t4, v4
+    li t5, -1
+    bne t4, t5, fail
+    //     Element 0 load-tag page fault traps (vl unmodified); element 1
+    //     load-tag page fault (0xC001FFF8 -> tag 0xC0021FFF mapped,
+    //     0xC0020000 -> tag 0xC0022000 unmapped) trims vl to 1:
+    vmv.v.i v2, -1
+    li t0, (VA_UNM - (VA_A >> 5))
+    csrw CSR_SVITTS, t0
+    ptr t1, VA_A, 5
+    li s2, 0
+    li s4, -1
+    mprv MSTATUS_MPP_S
+    vle64ff.v v2, (t1)
+    mprv_off
+    expect_trap CAUSE_LOAD_PAGE_FAULT, VA_UNM
+    bnez s4, fail
+    bnez s5, fail
+    csrr t4, vl
+    li t5, 4
+    bne t4, t5, fail
+    csrr t4, vstart
+    bnez t4, fail
+    vmv.x.s t4, v2
+    li t5, -1
+    bne t4, t5, fail
+    la t0, page_a
+    map_page 0x1F, (DATA_S | PTE_MTAG)
+    la t0, page_a2
+    map_page 0x20, (DATA_S | PTE_MTAG)
+    la t0, tag_s
+    map_page 0x21, DATA_S
+    sfence.vma
+    la t0, tag_s
+    li t2, 0xFFF
+    add t0, t0, t2
+    li t2, 0x55
+    sb t2, 0(t0)
+    la t0, page_a
+    li t2, 0xFF8
+    add t0, t0, t2
+    li t3, 0x3333333333333333
+    sd t3, 0(t0)
+    li t0, 0xBA021000
+    csrw CSR_SVITTS, t0
+    vsetivli t0, 2, e64, m1, tu, mu
+    vmv.v.i v2, -1
+    ptr t1, 0xC001FFF8, 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    vle64.v v2, (t1)
+    mprv_off
+    expect_trap CAUSE_LOAD_PAGE_FAULT, 0xC0022000
+    csrr t4, vstart
+    li t5, 1
+    bne t4, t5, fail
+    csrw vstart, zero
+    vmv.v.i v2, -1
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    vle64ff.v v2, (t1)
+    mprv_off
+    expect_none
+    csrr t4, vl
+    li t5, 1
+    bne t4, t5, fail
+    vmv.x.s t4, v2
+    bne t4, t3, fail
+    la t2, l0_table
+    sd zero, (0x1F * 8)(t2)
+    sd zero, (0x20 * 8)(t2)
+    sd zero, (0x21 * 8)(t2)
+    la t0, tag_s
+    li t2, 0xFFF
+    add t0, t0, t2
+    sb zero, 0(t0)
+    set_tag tag_s, VA_A, 0
+    la t0, page_a
+    sd zero, 0(t0)
+    sd zero, 8(t0)
+    li t2, 0xFF8
+    add t0, t0, t2
+    sd zero, 0(t0)
+    li t0, VITT_S
+    csrw CSR_SVITTS, t0
+    sfence.vma
+
     // ------------------------------------------------------------------
     // 15. LR/SC and AMOs are never split: an AMO over the page without
     //     MTAG and the tagged-data page translates its first page only
