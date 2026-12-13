@@ -6,8 +6,10 @@
 // trap details: a data address breakpoint (Sdtrig) has priority over the
 // tag check (Sail's load and store address triggers fire before the
 // access, the timing that the Debug spec suggests; one that fires after
-// it would follow the tag check), the tag loads of the check are not
-// matched by triggers, a
+// it would follow the tag check), the load tag operations of a checked
+// regular load or store match Sdtrig load triggers at mc_tag_va while
+// checktag, settag and unchecked accesses do not (riscv-memory-tagging
+// issue #142), a
 // fault of a tag load writes 0 to mtinst, and a tag mismatch at effective
 // V = 1 leaves GVA clear.
 //
@@ -40,10 +42,16 @@
 #define MSTATUS_GVA      (1 << 38)
 #define MSTATUS_MPV      (1 << 39)
 
-// mcontrol6 (type 6) triggers matching M-mode load and store addresses,
-// with the breakpoint action.
-#define MCONTROL6_M_LOAD  ((6 << 60) | (1 << 6) | 1)
-#define MCONTROL6_M_STORE ((6 << 60) | (1 << 6) | 2)
+// mcontrol6 (type 6) triggers matching M-mode load and store addresses or
+// 8-bit data values, with the breakpoint action.
+#define MCONTROL6_M_LOAD        ((6 << 60) | (1 << 6) | 1)
+#define MCONTROL6_M_STORE       ((6 << 60) | (1 << 6) | 2)
+#define MCONTROL6_M_LOAD_DATA8  (MCONTROL6_M_LOAD | (1 << 21) | (1 << 16))
+#define MCONTROL6_M_STORE_DATA8 (MCONTROL6_M_STORE | (1 << 21) | (1 << 16))
+#define MCONTROL6_CHAIN         (1 << 11)
+#define MCONTROL6_HIT_MASK      ((1 << 25) | (1 << 22))
+#define MCONTROL6_HIT_BEFORE    (1 << 22)
+#define MCONTROL6_HIT_IMM_AFTER ((1 << 25) | (1 << 22))
 
 #define CAUSE_BREAKPOINT     3
 #define CAUSE_LOAD_ACCESS    5
@@ -55,6 +63,9 @@
 // directly. Register arguments are architectural register numbers.
 .macro settag rs1, imm4
   .4byte ((0x41 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
+.endm
+.macro checktag rs1, imm4
+  .4byte ((0x43 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
 .endm
 .macro cbo_inval rs1
   .4byte ((0 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
@@ -194,6 +205,21 @@
     bne s3, t5, fail
     li t6, \vstart
     bne s4, t6, fail
+.endm
+// A breakpoint on the tag byte of the chunk at data_buf + off (4-bit tags,
+// mvitt in s8), at vector element vstart, with mtinst == 0.
+.macro expect_tag_breakpoint off, vstart
+    li t6, CAUSE_BREAKPOINT
+    bne s2, t6, fail
+    la t5, data_buf
+    li t6, \off
+    add t5, t5, t6
+    srli t5, t5, 5
+    add t5, t5, s8
+    bne s3, t5, fail
+    li t6, \vstart
+    bne s4, t6, fail
+    bnez s9, fail
 .endm
 
 // Run insn with MPRV = 1, MPV = 1 and MPP = S (effective privilege VS):
@@ -1026,60 +1052,169 @@ main:
     csrr t4, vl
     li t5, 8
     bne t4, t5, fail
-    //    d. the tag loads of an implicit check are not matched by
-    //       triggers: with a load address trigger on the tag byte of chunk
-    //       0, a matching amoadd.d is performed, and a mismatching one
-    //       raises a software-check exception; with one on the tag byte of
-    //       chunk 9, vle32.v raises it at element 4; and with one on the
-    //       tag byte of their first chunk, a matching sd, a matching LR/SC
-    //       pair (chunk 1, the same tag byte), a matching cbo.zero of the
-    //       block at data_buf + 64 (tagged 5 again) and a matching vse32.v
-    //       to data_buf + 160 (chunks 10 and 11) are performed,
+    //    d. the load tag operations of a checked regular load or store
+    //       match Sdtrig load triggers at mc_tag_va, whereas store
+    //       triggers, checktag, settag and unchecked accesses do not
+    //       (riscv-memory-tagging issue #142):
+    //       - Load address trigger on mc_tag_va: matches amoadd.d (both
+    //         matching and mismatching pointer tag), amocas.d, amoadd.b,
+    //         amocas.q, sd, lr.d, sc.d (with and without a reservation),
+    //         cbo.zero (both on its first chunk's tag byte and on a later
+    //         chunk's tag byte), and vector loads and stores (vle32.v,
+    //         vse32.v, vlse32.v, vluxei32.v, and vle32ff.v after element 0
+    //         without trimming vl), writing neither rd/vd nor memory at or
+    //         after the triggered chunk, and taking priority over a load
+    //         tag fault on UNMAPPED_TAG_TABLE.
     li t2, 1
+    li t3, 0x55
     ptr t1, 0, 5
     arm_tag MCONTROL6_M_LOAD, 0
     clear_trap
     amoadd.d t3, t2, (t1)
-    expect_none
+    disarm
+    expect_tag_breakpoint 0, 0
+    li t5, 0x55
+    bne t3, t5, fail
+    peek 0
+    li t5, 0x33
+    bne t4, t5, fail
     ptr t1, 0, 6
+    arm_tag MCONTROL6_M_LOAD, 0
     clear_trap
     amoadd.d t3, t2, (t1)
     disarm
-    expect_swcheck 0
+    expect_tag_breakpoint 0, 0
+    li t5, 0x55
+    bne t3, t5, fail
     peek 0
-    li t5, 0x34
+    li t5, 0x33
     bne t4, t5, fail
-    ptr t1, 128, 5
-    arm_tag MCONTROL6_M_LOAD, 144
+    li a0, 0x33
+    li a1, 0x44
+    ptr t1, 0, 5
+    arm_tag MCONTROL6_M_LOAD, 0
     clear_trap
-    vle32.v v2, (t1)
+    amocas_d 10, 11, 6
     disarm
-    expect_swcheck 4
+    expect_tag_breakpoint 0, 0
+    peek 0
+    li t5, 0x33
+    bne t4, t5, fail
+    arm_tag MCONTROL6_M_LOAD, 0
+    clear_trap
+    amoadd_b 28, 7, 6
+    disarm
+    expect_tag_breakpoint 0, 0
+    peek 0
+    li t5, 0x33
+    bne t4, t5, fail
+    // 16-byte amocas.q at offset 0:
+    li a0, 0x33
+    li a1, 9
+    li a2, 0x77
+    li a3, 0x88
+    ptr t1, 0, 5
+    arm_tag MCONTROL6_M_LOAD, 0
+    clear_trap
+    amocas_q 10, 12, 6
+    disarm
+    expect_tag_breakpoint 0, 0
+    peek 0
+    li t5, 0x33
+    bne t4, t5, fail
+    // At offset 28 an 8-byte ld straddles chunks 1 (16..31) and 2
+    // (32..47), whose second tag byte is at tag_off(32):
+    ptr t1, 28, 5
+    li t3, 0x55
+    arm_tag MCONTROL6_M_LOAD, 32
+    clear_trap
+    ld t3, 0(t1)
+    disarm
+    expect_tag_breakpoint 32, 0
+    li t5, 0x55
+    bne t3, t5, fail
+    // Checked sd (matching and mismatching) matches load trigger at mc_tag_va:
     ptr t1, 0, 5
     li t2, 0x77
     arm_tag MCONTROL6_M_LOAD, 0
     clear_trap
     sd t2, 0(t1)
-    expect_none
+    disarm
+    expect_tag_breakpoint 0, 0
+    ptr t1, 0, 6
+    arm_tag MCONTROL6_M_LOAD, 0
+    clear_trap
+    sd t2, 0(t1)
+    disarm
+    expect_tag_breakpoint 0, 0
+    peek 0
+    li t5, 0x33
+    bne t4, t5, fail
+    // lr.d, sc.d with a reservation, and failing sc.d without a reservation:
     ptr t1, 16, 5
+    li t3, 0x55
+    arm_tag MCONTROL6_M_LOAD, 16
     clear_trap
     lr.d t3, (t1)
+    disarm
+    expect_tag_breakpoint 16, 0
+    li t5, 0x55
+    bne t3, t5, fail
+    lr.d t5, (t1)
+    arm_tag MCONTROL6_M_LOAD, 16
+    clear_trap
     sc.d t3, t2, (t1)
     disarm
-    expect_none
+    expect_tag_breakpoint 16, 0
+    li t5, 0x55
+    bne t3, t5, fail
+    // Clear the reservation (a breakpointed sc.d did not consume it when
+    // invalidate_on_xret is false), verify sc.d without trigger fails
+    // (rd != 0), then verify failing sc.d still matches load trigger at
+    // mc_tag_va:
+    la sp, data_buf
+    addi sp, sp, 16
+    ld t5, 0(sp)
+    sc.d t4, t5, (sp)
+    mv sp, s7
+    sc.d t4, t2, (t1)
+    beqz t4, fail
+    li t3, 0x55
+    arm_tag MCONTROL6_M_LOAD, 16
+    clear_trap
+    sc.d t3, t2, (t1)
+    disarm
+    expect_tag_breakpoint 16, 0
+    li t5, 0x55
+    bne t3, t5, fail
+    // Perform the sd and lr.d/sc.d unarmed so data_buf[0] and [16] hold 0x77:
+    ptr t4, 0, 5
+    sd t2, 0(t4)
+    lr.d t5, (t1)
+    sc.d t3, t2, (t1)
     bnez t3, fail
-    peek 0
-    li t5, 0x77
-    bne t4, t5, fail
-    peek 16
-    li t5, 0x77
-    bne t4, t5, fail
+    // cbo.zero of block at data_buf + 64 (chunks 4..7): matches load
+    // trigger on tag byte of chunk 4 (64) AND on tag byte of chunk 6 (96)
+    // even when rs1 addresses chunk 4:
     set_tags 64, 5, 3
     fill_block 64, -1
     ptr t1, 64, 5
     arm_tag MCONTROL6_M_LOAD, 64
     clear_trap
     cbo_zero 6
+    disarm
+    expect_tag_breakpoint 64, 0
+    check_block 64, -1
+    arm_tag MCONTROL6_M_LOAD, 96
+    clear_trap
+    cbo_zero 6
+    disarm
+    expect_tag_breakpoint 96, 0
+    check_block 64, -1
+    // Unchecked Zicbom, Zicbop, sp-based accesses, checktag and settag do
+    // NOT match load triggers on mc_tag_va:
+    arm_tag MCONTROL6_M_LOAD, 64
+    clear_trap
     ptr t1, (64 + 20), 6
     cbo_clean 6
     cbo_flush 6
@@ -1087,23 +1222,470 @@ main:
     prefetch_i 0, 6
     prefetch_r 32, 6
     prefetch_w -32, 6
+    ptr sp, 64, 6
+    ld t4, 0(sp)
+    sd t4, 0(sp)
+    mv sp, s7
+    ptr t0, 64, 5
+    checktag 5, 3
+    settag 5, 3
     disarm
     expect_none
+    // Now perform cbo.zero unarmed and verify block is zeroed:
+    ptr t1, 64, 5
+    cbo_zero 6
     check_block 64, 0
+    // Vector loads and stores with load trigger on mc_tag_va:
+    // Chunks 9 (offset 144) and 10 (offset 160) occupy distinct 4-bit tag
+    // bytes (144 >> 5 = 4 vs 160 >> 5 = 5), so arming on offset 160's tag
+    // byte fires starting at the first element in chunk 10:
+    set_tags 144, 5, 2
+    li t2, 0x0000000200000001
+    poke 144, t2
+    li t2, 0x0000000400000003
+    poke 152, t2
     vsetivli t0, 8, e32, m2, ta, ma
+    vmv.v.i v2, -1
+    ptr t1, 144, 5
+    arm_tag MCONTROL6_M_LOAD, 160
+    clear_trap
+    vle32.v v2, (t1)
+    disarm
+    expect_tag_breakpoint 160, 4
+    vmv.x.s t4, v2
+    li t5, 1
+    bne t4, t5, fail
+    vslidedown.vi v4, v2, 3
+    vmv.x.s t4, v4
+    li t5, 4
+    bne t4, t5, fail
+    vslidedown.vi v4, v2, 4
+    vmv.x.s t4, v4
+    li t5, -1
+    bne t4, t5, fail
+    // vse32.v from 144 (elements 0..3 in chunk 9, elements 4..7 in chunk 10):
+    li t2, -1
+    poke 160, t2
     vid.v v4
-    ptr t1, 160, 5
     arm_tag MCONTROL6_M_LOAD, 160
     clear_trap
     vse32.v v4, (t1)
     disarm
-    expect_none
+    expect_tag_breakpoint 160, 4
+    peek 152
+    li t5, 0x0000000300000002
+    bne t4, t5, fail
+    peek 160
+    li t5, -1
+    bne t4, t5, fail
+    // Strided vlse32.v (stride 16 from 144 -> element 1 at 160):
+    li t2, 16
+    vsetivli t0, 4, e32, m2, ta, ma
+    arm_tag MCONTROL6_M_LOAD, 160
+    clear_trap
+    vlse32.v v2, (t1), t2
+    disarm
+    expect_tag_breakpoint 160, 1
+    // Indexed vluxei32.v (offsets 0, 8, 16, ... from 144 -> element 2 at 160):
+    vsetivli t0, 8, e32, m2, ta, ma
+    vid.v v8
+    vsll.vi v8, v8, 3
+    arm_tag MCONTROL6_M_LOAD, 160
+    clear_trap
+    vluxei32.v v2, (t1), v8
+    disarm
+    expect_tag_breakpoint 160, 2
+    // Fault-only-first vle32ff.v (from 144 -> element 4 at 160, even with
+    // mismatching chunk 10 tag 6): takes breakpoint with vstart = 4 and
+    // vl = 8 unmodified!
+    set_tags 160, 6, 0
+    vsetivli t0, 8, e32, m2, ta, ma
+    arm_tag MCONTROL6_M_LOAD, 160
+    clear_trap
+    vle32ff.v v2, (t1)
+    disarm
+    expect_tag_breakpoint 160, 4
+    csrr t4, vl
+    li t5, 8
+    bne t4, t5, fail
+    // Perform vse32.v to 160..191 unarmed (restore chunk 9 tag = 6 and
+    // chunks 10..11 tag = 5):
+    set_tags 144, 6, 0
+    set_tags 160, 5, 1
+    vsetivli t0, 8, e32, m2, ta, ma
+    vid.v v4
+    ptr t1, 160, 5
+    vse32.v v4, (t1)
     peek 160
     li t5, 0x0000000100000000
     bne t4, t5, fail
     peek 184
     li t5, 0x0000000700000006
     bne t4, t5, fail
+    // Store triggers (address and data) do NOT match load tag operations:
+    arm_tag MCONTROL6_M_STORE, 0
+    clear_trap
+    ptr t1, 0, 5
+    ld t3, 0(t1)
+    sd t3, 0(t1)
+    li t2, 0
+    amoadd.d t3, t2, (t1)
+    disarm
+    expect_none
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, MCONTROL6_M_STORE_DATA8
+    csrw tdata1, t6
+    clear_trap
+    ld t3, 0(t1)
+    sd t3, 0(t1)
+    nop
+    disarm
+    expect_none
+    // Load address trigger on mc_tag_va has priority over a load tag fault
+    // when mvitt points to UNMAPPED_TAG_TABLE:
+    li t0, UNMAPPED_TAG_TABLE
+    csrw CSR_MVITT, t0
+    la a4, data_buf
+    srli a4, a4, 5
+    add a4, a4, t0
+    csrw tdata2, a4
+    li t6, MCONTROL6_M_LOAD
+    csrw tdata1, t6
+    ptr t1, 0, 5
+    clear_trap
+    ld t3, 0(t1)
+    disarm
+    csrw CSR_MVITT, s8
+    li t6, CAUSE_BREAKPOINT
+    bne s2, t6, fail
+    bne s3, a4, fail
+    // Load data trigger (Compare_Data, 8-bit, Hit_imm_after) on the tag
+    // byte (0x55 for chunks 0 and 1):
+    // - Fires after a retiring checked ld and checked sd (mepc = nextPC,
+    //   mtval = mc_tag_va, hit = Hit_imm_after);
+    // - Does NOT fire when the checked ld/sd traps on tag mismatch;
+    // - On vle32ff.v from 128 (chunk 8 tag 5, chunk 9 tag 6 -> tag byte is
+    //   0x65; chunk 10..11 at 160 has tag byte 0x55): if we test from 144
+    //   (chunk 9 tag 5 -> byte 0x55, chunk 10 tag 6 -> byte 0x56), matching
+    //   0x56 (only read by trimmed element 4) does NOT fire, whereas
+    //   matching 0x55 (read by retired elements 0..3) DOES fire after trim!
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, MCONTROL6_M_LOAD_DATA8
+    csrw tdata1, t6
+    ptr t1, 0, 5
+    clear_trap
+    .option push
+    .option norvc
+    ld t3, 0(t1)
+after_tag_data_ld:
+    nop
+    .option pop
+    csrr t4, tdata1
+    disarm
+    expect_tag_breakpoint 0, 0
+    la t5, after_tag_data_ld
+    bne s5, t5, fail
+    li t5, MCONTROL6_HIT_MASK
+    and t4, t4, t5
+    li t5, MCONTROL6_HIT_IMM_AFTER
+    bne t4, t5, fail
+    li t5, 0x77
+    bne t3, t5, fail
+    // Checked sd with load data trigger on tag byte 0x55: stores 0x88 and
+    // fires after sd!
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, MCONTROL6_M_LOAD_DATA8
+    csrw tdata1, t6
+    li t2, 0x88
+    clear_trap
+    .option push
+    .option norvc
+    sd t2, 0(t1)
+after_tag_data_sd:
+    nop
+    .option pop
+    disarm
+    expect_tag_breakpoint 0, 0
+    la t5, after_tag_data_sd
+    bne s5, t5, fail
+    peek 0
+    li t5, 0x88
+    bne t4, t5, fail
+    li t2, 0x77
+    poke 0, t2
+    // Mismatching checked ld and sd trap with software check and leave the
+    // load data trigger un-fired (hit == 0, no crash on trap entry):
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, MCONTROL6_M_LOAD_DATA8
+    csrw tdata1, t6
+    ptr t1, 0, 6
+    clear_trap
+    ld t3, 0(t1)
+    csrr t4, tdata1
+    expect_swcheck 0
+    li t5, MCONTROL6_HIT_MASK
+    and t4, t4, t5
+    bnez t4, fail
+    clear_trap
+    sd t2, 0(t1)
+    csrr t4, tdata1
+    disarm
+    expect_swcheck 0
+    li t5, MCONTROL6_HIT_MASK
+    and t4, t4, t5
+    bnez t4, fail
+    // vle32ff.v trim vs load data trigger: set chunks 8..9 = 5 (byte 0x55)
+    // and chunks 10..11 = 7 (byte 0x77); vle32ff.v of 8 words from 144
+    // loads elements 0..3 (chunk 9, byte 0x55) and trims vl = 4 at element
+    // 4 (chunk 10, byte 0x77):
+    set_tags 128, 5, 1
+    set_tags 160, 7, 1
+    vsetivli t0, 8, e32, m2, ta, ma
+    ptr t1, 144, 5
+    li t6, 0x77
+    csrw tdata2, t6
+    li t6, MCONTROL6_M_LOAD_DATA8
+    csrw tdata1, t6
+    clear_trap
+    .option push
+    .option norvc
+    vle32ff.v v2, (t1)
+    nop
+    .option pop
+    csrr t4, tdata1
+    disarm
+    expect_none
+    csrr t5, vl
+    li t6, 4
+    bne t5, t6, fail
+    li t5, MCONTROL6_HIT_MASK
+    and t4, t4, t5
+    bnez t4, fail
+    // Segment vlseg2e64ff.v (nf = 2, vl = 2) from 136:
+    // - Segment 0: field 0 at 136 (chunk 8, byte 0x55, tag 5), field 1 at
+    //   144 (chunk 9, byte 0x55, tag 5) -> succeeds;
+    // - Segment 1: field 0 at 152 (chunk 9, byte 0x55, tag 5) succeeds,
+    //   field 1 at 160 (chunk 10, byte 0x77, tag 7 != 5) mismatches and
+    //   trims vl = 1! Even if segment 0 was masked off so only segment 1's
+    //   field 0 read byte 0x55 before field 1 trimmed vl = 1, saved_triggers
+    //   rolls back segment 1's Hit_imm_after match!
+    vsetivli t0, 2, e64, m1, tu, mu
+    li t4, 2               // v0 mask = 0b10: segment 0 masked off, segment 1 active
+    vmv.s.x v0, t4
+    ptr t1, 136, 5
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, MCONTROL6_M_LOAD_DATA8
+    csrw tdata1, t6
+    clear_trap
+    .option push
+    .option norvc
+    vlseg2e64ff.v v8, (t1), v0.t
+    nop
+    .option pop
+    csrr t4, tdata1
+    disarm
+    expect_none
+    csrr t5, vl
+    li t6, 1
+    bne t5, t6, fail
+    li t5, MCONTROL6_HIT_MASK
+    and t4, t4, t5
+    bnez t4, fail
+    vsetivli t0, 8, e32, m2, ta, ma
+    ptr t1, 144, 5
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, MCONTROL6_M_LOAD_DATA8
+    csrw tdata1, t6
+    clear_trap
+    .option push
+    .option norvc
+    vle32ff.v v2, (t1)
+after_vleff_tag_data:
+    nop
+    .option pop
+    disarm
+    expect_tag_breakpoint 144, 0
+    la t5, after_vleff_tag_data
+    bne s5, t5, fail
+    csrr t5, vl
+    li t6, 4
+    bne t5, t6, fail
+    // Restore chunk 9 tag = 6 and chunks 10..11 tag = 5:
+    set_tags 144, 6, 0
+    set_tags 160, 5, 1
+    // Trigger chains across va and mc_tag_va (if >= 4 triggers exist):
+    li t6, 3
+    csrw tselect, t6
+    csrr t4, tselect
+    bne t4, t6, 3f
+    // 1) Symmetric `before` chains [va, mc_tag_va] AND [mc_tag_va, va] both
+    //    fire before tag mismatch on a mismatching pointer (tag 6 vs 5):
+    csrw tselect, zero
+    disarm
+    arm (MCONTROL6_M_LOAD | MCONTROL6_CHAIN), 0
+    li t6, 1
+    csrw tselect, t6
+    disarm
+    arm_tag MCONTROL6_M_LOAD, 0
+    ptr t1, 0, 6
+    clear_trap
+    ld t3, 0(t1)
+    expect_tag_breakpoint 0, 0
+    // Reversed index order [T0 = mc_tag_va (chain), T1 = va]:
+    csrw tselect, zero
+    disarm
+    arm_tag (MCONTROL6_M_LOAD | MCONTROL6_CHAIN), 0
+    li t6, 1
+    csrw tselect, t6
+    disarm
+    arm MCONTROL6_M_LOAD, 0
+    clear_trap
+    ld t3, 0(t1)
+    expect_breakpoint 0, 0
+    // 2) Mixed-timing chain [T0 = Compare_Data on tag byte 0x55 (chain),
+    //    T1 = Compare_Address on va]:
+    //    - Alone on a matching ld, fires `after` retirement (hit = Hit_imm_after);
+    //    - On an ld at offset 28 (straddling chunks 1 and 2, tag bytes 0 and
+    //      1), when T0->T1 matches (`Hit_imm_after` on tag byte 0 + `Hit_before`
+    //      on va) and `before` chain B [T2 = Compare_Address on tag byte 1
+    //      (chain), T3 = Compare_Address on va] aborts the ld, T1's hit stays 0
+    //      (not falsely set to Hit_before), while T3 sets Hit_before;
+    //    - A 2-chunk 4-bit ld at offset 12 (chunks 0 and 1 sharing tag byte 0)
+    //      reads the shared tag byte once, so [T0 = Compare_Data 0x55 (chain),
+    //      T1 = Compare_Address on mc_tag_va] does NOT falsely fire `after`!
+    csrw tselect, zero
+    disarm
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, (MCONTROL6_M_LOAD_DATA8 | MCONTROL6_CHAIN)
+    csrw tdata1, t6
+    li t6, 1
+    csrw tselect, t6
+    disarm
+    arm MCONTROL6_M_LOAD, 0
+    ptr t1, 0, 5
+    clear_trap
+    .option push
+    .option norvc
+    ld t3, 0(t1)
+after_mixed_chain:
+    nop
+    .option pop
+    csrr t4, tdata1
+    expect_breakpoint 0, 0
+    la t5, after_mixed_chain
+    bne s5, t5, fail
+    li t5, MCONTROL6_HIT_MASK
+    and t4, t4, t5
+    li t5, MCONTROL6_HIT_IMM_AFTER
+    bne t4, t5, fail
+    // Now test Chain A (T0 data 0x55 -> T1 addr at offset 28) alongside
+    // aborting `before` Chain B (T2 addr on tag byte of chunk 2 -> T3 addr
+    // at offset 28) on ld at offset 28:
+    csrw tdata1, zero
+    arm MCONTROL6_M_LOAD, 28
+    li t6, 2
+    csrw tselect, t6
+    disarm
+    arm_tag (MCONTROL6_M_LOAD | MCONTROL6_CHAIN), 32
+    li t6, 3
+    csrw tselect, t6
+    disarm
+    arm MCONTROL6_M_LOAD, 28
+    ptr t1, 28, 5
+    clear_trap
+    ld t3, 0(t1)
+    csrr a4, tdata1            // T3 hit must be Hit_before
+    disarm
+    li t6, 2
+    csrw tselect, t6
+    disarm
+    li t6, 1
+    csrw tselect, t6
+    csrr a5, tdata1            // T1 hit must remain 0
+    disarm
+    csrw tselect, zero
+    disarm
+    expect_breakpoint 28, 0
+    li t5, MCONTROL6_HIT_MASK
+    and a4, a4, t5
+    li t5, MCONTROL6_HIT_BEFORE
+    bne a4, t5, fail
+    li t5, MCONTROL6_HIT_MASK
+    and a5, a5, t5
+    bnez a5, fail
+    // Shared 4-bit tag byte across chunks 0 and 1 (offset 12..19): T0
+    // (Compare_Data 0x55, chain=1) -> T1 (Compare_Address mc_tag_va) does
+    // NOT falsely fire `after`:
+    li t6, 0x55
+    csrw tdata2, t6
+    li t6, (MCONTROL6_M_LOAD_DATA8 | MCONTROL6_CHAIN)
+    csrw tdata1, t6
+    li t6, 1
+    csrw tselect, t6
+    arm_tag MCONTROL6_M_LOAD, 0
+    ptr t1, 12, 5
+    clear_trap
+    .option push
+    .option norvc
+    ld t3, 0(t1)
+    nop
+    .option pop
+    disarm
+    csrw tselect, zero
+    disarm
+    expect_none
+3:  csrw tselect, zero
+    // 7-bit tags (mc_tag_width = 8, mc_tag_va = mvitt + (va >> 4)): chunks
+    // 0 and 1 have distinct tag bytes:
+    li t0, (3 << MT_MODE_SHIFT)
+    csrs CSR_MSECCFG, t0
+    csrr t4, CSR_MSECCFG
+    srli t4, t4, MT_MODE_SHIFT
+    andi t4, t4, 3
+    li t5, MT_MODE_TAG7
+    bne t4, t5, 2f
+    la t0, tag_region
+    li t4, 4096
+    add t0, t0, t4
+    la t4, data_buf
+    srli t4, t4, 4
+    sub a6, t0, t4
+    csrw CSR_MVITT, a6
+    csrr a6, CSR_MVITT
+    ptr7 t0, 0, 0x2a
+    settag 5, 1
+    la a4, data_buf
+    addi a4, a4, 16
+    srli a4, a4, 4
+    add a4, a4, a6         // mc_tag_va of chunk 1 (8-bit tags)
+    csrw tdata2, a4
+    li t6, MCONTROL6_M_LOAD
+    csrw tdata1, t6
+    clear_trap
+    ptr7 t1, 0, 0x2a
+    ld t3, 0(t1)           // chunk 0 does not touch chunk 1's tag byte
+    checktag 5, 1          // checktag/settag never match triggers
+    settag 5, 1
+    expect_none
+    ptr7 t1, 16, 0x2a
+    ld t3, 0(t1)           // chunk 1 matches load trigger at a4
+    disarm
+    li t6, CAUSE_BREAKPOINT
+    bne s2, t6, fail
+    bne s3, a4, fail
+2:  li t0, (3 << MT_MODE_SHIFT)
+    csrc CSR_MSECCFG, t0
+    li t0, (MT_MODE_TAG4 << MT_MODE_SHIFT)
+    csrs CSR_MSECCFG, t0
+    csrw CSR_MVITT, s8
+    set_tags 0, 5, 3
     csrci mstatus, MSTATUS_MIE
     //    e. a fault of a tag load does not arise from the access of the
     //       instruction, so it writes 0 to mtinst, not the transformed
@@ -1242,11 +1824,11 @@ record_trap:
     csrr s2, mcause
     csrr s3, mtval
     csrr s4, vstart
+    csrr s5, mepc
     csrr s6, mstatus
     csrr s9, CSR_MTINST
     csrw vstart, zero
-    csrr t5, mepc
-    addi t5, t5, 4
+    addi t5, s5, 4
     csrw mepc, t5
     mret
 #else

@@ -187,7 +187,7 @@ function clause execute CHECKTAG(imm, rs1) = {
   // checktag checks whole chunks: chunk_count + 1 chunks of 16 bytes
   // starting at the chunk containing va.
   foreach (i from 0 to unsigned(imm)) {
-    match zimt_load_mc_tag(vitt, zimt_chunk(va, i), mode, default_access_info(Load(Tag)), false) {
+    match zimt_load_mc_tag(vitt, zimt_chunk(va, i), mode, default_access_info(Load(Tag))) {
       Err(e) => return e,
       Ok(mc_tag) => if mc_tag != expected then return trap(make_mem_tag_exception(false)),
     }

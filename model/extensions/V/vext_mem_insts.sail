@@ -146,6 +146,7 @@ function clause execute VLSEGFFTYPE(nf, vm, rs1, width, vd) = {
   foreach (i from 0 to (num_elem - 1)) {
     if not(trimmed) then {
       if mask[i] == 0b1 then { // active segments
+        let saved_triggers = triggers;
         foreach (j from 0 to (nf - 1)) {
           if not(trimmed) then {
             let elem_offset = (i * nf + j) * load_width_bytes;
@@ -162,6 +163,7 @@ function clause execute VLSEGFFTYPE(nf, vm, rs1, width, vd) = {
               },
               Err(e)   => if i == 0 then return e
                           else {
+                            triggers = saved_triggers;
                             vl = to_bits(i);
                             csr_write_callback(csr_name_map("vl"), zero_extend(vl));
                             trimmed = true

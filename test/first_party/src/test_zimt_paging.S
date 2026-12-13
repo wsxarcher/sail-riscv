@@ -3044,6 +3044,334 @@ main:
     csrc CSR_VSSTATUS, t0
     csrc mstatus, t0
 
+    // ------------------------------------------------------------------
+    // 19. Sdtrig triggers on load tag and store tag operations under
+    //     Sv39 and two-stage paging (riscv-memory-tagging issue #142).
+    csrw tselect, zero
+    li t0, VITT_S
+    csrw CSR_SVITTS, t0
+    csrw CSR_VSVITTS, t0
+    li t0, VITT_U
+    csrw CSR_SVITTU, t0
+    csrw CSR_VSVITTU, t0
+    csrw hgatp, zero
+    la t0, root_table
+    srli t0, t0, RISCV_PGSHIFT
+    li t1, SATP_MODE_SV39
+    slli t1, t1, 60
+    or t0, t0, t1
+    csrw vsatp, t0
+    hfence.gvma
+    hfence.vvma
+    la t0, page_a
+    li a4, 0xCAFEBABE12345678
+    sd a4, 0(t0)
+    la t0, page_d
+    sd a4, 0(t0)
+
+    // 19a. S-mode and U-mode checked ld/sd match load triggers at
+    //      mc_tag_va (GVA = 0, mtinst = 0), whereas checktag, settag,
+    //      store triggers, untagged pages (VA_B, VA_C), exempt code pages
+    //      (VA_XC, VA_UXC), supervisor->user accesses (SUM = 1 on VA_D),
+    //      and unmapped data pages (VA_UNM -> page fault 13) do not:
+    li a3, (VA_TS + TAG_OFF(VA_A))
+    csrw tdata2, a3
+    li t0, ((6 << 60) | (1 << 4) | 1)     // mcontrol6: s = 1, load = 1
+    csrw tdata1, t0
+    ptr t1, VA_A, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_trap CAUSE_BREAKPOINT, (VA_TS + TAG_OFF(VA_A))
+    bnez s4, fail
+    bnez s5, fail
+    expect_canary t4
+    li s2, 0
+    li t4, 0x1111
+    run (VA_NC + CODE_SD), MSTATUS_MPP_S
+    expect_trap CAUSE_BREAKPOINT, (VA_TS + TAG_OFF(VA_A))
+    bnez s5, fail
+    la t0, page_a
+    ld t2, 0(t0)
+    bne t2, a4, fail
+    // checktag, settag, exempt code VA_XC, untagged VA_B/VA_C do not trap:
+    li s2, 0
+    run (VA_NC + CODE_CHECKTAG), MSTATUS_MPP_S
+    expect_none
+    li s2, 0
+    run (VA_NC + CODE_SETTAG), MSTATUS_MPP_S
+    expect_none
+    li s2, 0
+    run (VA_XC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    bne t4, a4, fail
+    ptr t1, VA_B, 0
+    li t0, (VA_TS + TAG_OFF(VA_B))
+    csrw tdata2, t0
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    ptr t1, VA_C, 0
+    li t0, (VA_TS + TAG_OFF(VA_C))
+    csrw tdata2, t0
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    // Supervisor access to user tagged-data page VA_D (SUM = 1) is unchecked:
+    li t0, MSTATUS_SUM
+    csrs mstatus, t0
+    li t0, (VA_TS + TAG_OFF(VA_D))
+    csrw tdata2, t0
+    ptr t1, VA_D, 5
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    li t0, MSTATUS_SUM
+    csrc mstatus, t0
+    // Unmapped VA_UNM raises data load page fault (13), not tag trigger:
+    li t0, (VA_TS + TAG_OFF(VA_UNM))
+    csrw tdata2, t0
+    ptr t1, VA_UNM, 0
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_trap CAUSE_LOAD_PAGE_FAULT, VA_UNM
+    // Store trigger on mc_tag_va matches neither ld/sd nor settag/checktag:
+    csrw tdata1, zero
+    csrw tdata2, a3
+    li t0, ((6 << 60) | (1 << 4) | 2)     // mcontrol6: s = 1, store = 1
+    csrw tdata1, t0
+    ptr t1, VA_A, 0
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_none
+    li s2, 0
+    mv t4, a4
+    run (VA_NC + CODE_SD), MSTATUS_MPP_S
+    expect_none
+    li s2, 0
+    run (VA_NC + CODE_CHECKTAG), MSTATUS_MPP_S
+    expect_none
+    li s2, 0
+    run (VA_NC + CODE_SETTAG), MSTATUS_MPP_S
+    expect_none
+    // Straddling 8-byte load across untagged VA_N and tagged-data VA_T
+    // (Rule 6: checked on both pages): matches load trigger at mc_tag_va
+    // of VA_T:
+    csrw tdata1, zero
+    li t0, (VA_TS + TAG_OFF(VA_T))
+    csrw tdata2, t0
+    li t0, ((6 << 60) | (1 << 4) | 1)
+    csrw tdata1, t0
+    ptr t1, (VA_N + 0xFFC), 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    expect_trap CAUSE_BREAKPOINT, (VA_TS + TAG_OFF(VA_T))
+    expect_canary t4
+    // [mh]stateen0.MT = 0 beats a load trigger on mc_tag_va:
+    li t0, STATEEN0_MT
+    csrc CSR_MSTATEEN0, t0
+    li s2, 0
+    run (VA_NC + CODE_LD), MSTATUS_MPP_S
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    li t0, STATEEN0_MT
+    csrs CSR_MSTATEEN0, t0
+
+    // U-mode checked ld matches u = 1 load trigger at VA_TU_ALIAS + TAG_OFF(VA_D),
+    // while VA_UXC, checktag and settag do not:
+    csrw tdata1, zero
+    li a3, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    csrw tdata2, a3
+    li t0, ((6 << 60) | (1 << 3) | 1)     // mcontrol6: u = 1, load = 1
+    csrw tdata1, t0
+    ptr t1, VA_D, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), 0
+    expect_trap CAUSE_BREAKPOINT, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    bnez s5, fail
+    expect_canary t4
+    li s2, 0
+    run (VA_UXC + CODE_LD), 0
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    run (VA_UC + CODE_CHECKTAG), 0
+    expect_none
+    li s2, 0
+    run (VA_UC + CODE_SETTAG), 0
+    expect_none
+
+    // 19b. Guest tag addresses set GVA = 1 on load-trigger breakpoints:
+    //      VS-mode, VU-mode, M-mode MPRV = 1 with MPV = 1 (suppressed by
+    //      mstatus.MTAG_I = 1), and HS/HU HLV* (suppressed by
+    //      hstatus.MTAG_I = 1).
+    csrw tdata1, zero
+    li t0, (VA_TS + TAG_OFF(VA_A))
+    csrw tdata2, t0
+    li t0, ((6 << 60) | (1 << 24) | 1)    // mcontrol6: vs = 1, load = 1
+    csrw tdata1, t0
+    ptr t1, VA_A, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_LD), (MSTATUS_MPP_S | MSTATUS_MPV)
+    expect_trap CAUSE_BREAKPOINT, (VA_TS + TAG_OFF(VA_A))
+    li t5, 1
+    bne s5, t5, fail
+    expect_canary t4
+    li s2, 0
+    run (VA_NC + CODE_CHECKTAG), (MSTATUS_MPP_S | MSTATUS_MPV)
+    expect_none
+    li s2, 0
+    run (VA_NC + CODE_SETTAG), (MSTATUS_MPP_S | MSTATUS_MPV)
+    expect_none
+
+    // VU-mode:
+    csrw tdata1, zero
+    csrw tdata2, a3
+    li t0, ((6 << 60) | (1 << 23) | 1)    // mcontrol6: vu = 1, load = 1
+    csrw tdata1, t0
+    ptr t1, VA_D, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), MSTATUS_MPV
+    expect_trap CAUSE_BREAKPOINT, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    li t5, 1
+    bne s5, t5, fail
+    expect_canary t4
+
+    // M-mode MPRV = 1, MPV = 1, MPP = U (cur_privilege = M -> m = 1 trigger):
+    // fires with GVA = 1 when mstatus.MTAG_I = 0, and is unchecked (no
+    // trigger) when mstatus.MTAG_I = 1:
+    csrw tdata1, zero
+    li t0, ((6 << 60) | (1 << 6) | 1)     // mcontrol6: m = 1, load = 1
+    csrw tdata1, t0
+    li s2, 0
+    li t4, RD_CANARY
+    li t0, MSTATUS_MTAG_I
+    csrs mstatus, t0
+    csrsi mstatus, MSTATUS_MIE
+    mprv MSTATUS_MPV
+    ld t4, 0(t1)
+    mprv_off
+    csrci mstatus, MSTATUS_MIE
+    li t0, MSTATUS_MTAG_I
+    csrc mstatus, t0
+    expect_none
+    bne t4, a4, fail
+    li s2, 0
+    li t4, RD_CANARY
+    csrsi mstatus, MSTATUS_MIE
+    mprv MSTATUS_MPV
+    ld t4, 0(t1)
+    mprv_off
+    csrci mstatus, MSTATUS_MIE
+    expect_trap CAUSE_BREAKPOINT, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    li t5, 1
+    bne s5, t5, fail
+    expect_canary t4
+
+    // HS-mode and HU-mode HLV* (SPVP = 0 -> VU effective privilege,
+    // cur_privilege = S or U -> s = 1 or u = 1 trigger): fires with
+    // GVA = 1 when hstatus.MTAG_I = 0, and is unchecked when MTAG_I = 1:
+    li t0, HSTATUS_SPVP
+    csrc hstatus, t0
+    li t0, HSTATUS_HU | HSTATUS_VUMT | HSTATUS_HUPMM
+    csrs hstatus, t0
+    csrw tdata1, zero
+    li t0, ((6 << 60) | (1 << 4) | (1 << 3) | 1) // s = 1, u = 1, load = 1
+    csrw tdata1, t0
+    li t0, HSTATUS_MTAG_I
+    csrs hstatus, t0
+    li s2, 0
+    run (VA_NC + CODE_HLV), MSTATUS_MPP_S
+    expect_none
+    li s2, 0
+    run (VA_UC + CODE_HLV), 0
+    expect_none
+    li t0, HSTATUS_MTAG_I
+    csrc hstatus, t0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_NC + CODE_HLV), MSTATUS_MPP_S
+    expect_trap CAUSE_BREAKPOINT, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    li t5, 1
+    bne s5, t5, fail
+    expect_canary t4
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_HLV), 0
+    expect_trap CAUSE_BREAKPOINT, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    li t5, 1
+    bne s5, t5, fail
+    expect_canary t4
+    // M-mode hsv.d (checked -> breakpoint at mc_tag_va with GVA = 1,
+    // mtval2 = 0, memory unchanged) vs hlvx.wu (always unchecked -> no
+    // tag load, no trigger on mc_tag_va):
+    csrw tdata1, zero
+    li t0, ((6 << 60) | (1 << 6) | 1)     // m = 1, load = 1
+    csrw tdata1, t0
+    ptr t1, VA_D, 0
+    li t4, 0x2222
+    li s2, 0
+    csrsi mstatus, MSTATUS_MIE
+    hsv.d t4, (t1)
+    csrci mstatus, MSTATUS_MIE
+    expect_trap CAUSE_BREAKPOINT, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    li t5, 1
+    bne s5, t5, fail
+    bnez s8, fail
+    la t0, page_d
+    ld t2, 0(t0)
+    bne t2, a4, fail
+    // hlvx.wu is always unchecked even with vsatp = Bare (where every page
+    // is a tagged-data page for checked accesses):
+    csrr t3, vsatp
+    csrw vsatp, zero
+    hfence.vvma
+    la t1, code_page
+    srli t0, t1, 5
+    li t2, VITT_U
+    add t0, t2, t0
+    csrw tdata2, t0
+    li s2, 0
+    csrsi mstatus, MSTATUS_MIE
+    hlvx.wu t4, (t1)
+    csrci mstatus, MSTATUS_MIE
+    csrw vsatp, t3
+    hfence.vvma
+    expect_none
+    // Breakpoint delegated to HS-mode (medeleg[3], stvec = hs_trap):
+    // VU-mode checked ld sets scause = 3, stval = mc_tag_va,
+    // hstatus.GVA = 1, htinst = 0, htval = 0:
+    csrw tdata1, zero
+    csrw tdata2, a3
+    li t0, ((6 << 60) | (1 << 23) | 1)    // vu = 1, load = 1
+    csrw tdata1, t0
+    la t0, hs_trap
+    csrw stvec, t0
+    li t0, (1 << CAUSE_BREAKPOINT)
+    csrs medeleg, t0
+    ptr t1, VA_D, 0
+    li s2, 0
+    li t4, RD_CANARY
+    run (VA_UC + CODE_LD), MSTATUS_MPV
+    li t0, (1 << CAUSE_BREAKPOINT)
+    csrc medeleg, t0
+    expect_trap CAUSE_BREAKPOINT, (VA_TU_ALIAS + TAG_OFF(VA_D))
+    bnez s4, fail              // htinst == 0
+    bnez s8, fail              // htval == 0
+    srli t5, s7, 6
+    andi t5, t5, 1
+    li t6, 1
+    bne t5, t6, fail           // hstatus.GVA == 1
+    expect_canary t4
+
+    csrw tdata1, zero
+    li t0, HSTATUS_HU | HSTATUS_VUMT | HSTATUS_HUPMM
+    csrc hstatus, t0
+
 pass:
     call cleanup
     mv ra, s11
@@ -3056,6 +3384,9 @@ fail:
     ret
 
 cleanup:
+    csrci mstatus, MSTATUS_MIE
+    csrw tselect, zero
+    csrw tdata1, zero
     li t0, MSTATUS_MPRV | MSTATUS_SUM | MSTATUS_MXR | MSTATUS_MTAG_I
     csrc mstatus, t0
     csrw satp, zero

@@ -418,14 +418,16 @@ private function match_mcontrol6(
 
 private enum loop_chain_state = {
   NotInChain,
-  InChainWithMatch,
+  InChainWithBeforeMatch,
+  InChainWithAfterMatch,
   InChainWithoutMatch,
 }
 
 mapping loop_chain_state_name : loop_chain_state <-> string = {
-  NotInChain          <-> "not-in-chain",
-  InChainWithMatch    <-> "in-chain-with-match",
-  InChainWithoutMatch <-> "in-chain-without-match",
+  NotInChain             <-> "not-in-chain",
+  InChainWithBeforeMatch <-> "in-chain-with-before-match",
+  InChainWithAfterMatch  <-> "in-chain-with-after-match",
+  InChainWithoutMatch    <-> "in-chain-without-match",
 }
 
 overload to_str = {loop_chain_state_name}
@@ -455,7 +457,7 @@ private function match_memory_triggers(
   assert(hit == Hit_before | hit == Hit_imm_after);
 
   var chain_state : loop_chain_state =
-    if trigger_is_in_chain(triggers[0]) then InChainWithMatch else NotInChain;
+    if trigger_is_in_chain(triggers[0]) then InChainWithBeforeMatch else NotInChain;
 
   // The chain's priority is that of the lowest priority trigger in
   // the chain.  This is reset for each chain.
@@ -481,12 +483,15 @@ private function match_memory_triggers(
               None() => None(),
               Some(tval, mvariant) => {
                 chain_priority = min(chain_priority, mcontrol_priority(mvariant));
-                Some(struct { tval, is_gva, hit, mvariant, chain_priority, priv })
+                // If an earlier trigger in the chain matched `after`, the
+                // chain can only fire `after`, so propagate Hit_imm_after.
+                let effective_hit = if chain_state == InChainWithAfterMatch then Hit_imm_after else hit;
+                Some(struct { tval, is_gva, hit = effective_hit, mvariant, chain_priority, priv })
               },
             } else None(),
           Some(struct { chain_priority = trig_priority, _ }) => {
             // Update the chain priority from the existing match.
-            assert(chain_state == NotInChain | chain_state == InChainWithMatch);
+            assert(chain_state == NotInChain | chain_state == InChainWithBeforeMatch | chain_state == InChainWithAfterMatch);
             // The chain priority should only decrease along the chain.
             assert(trig_priority <= chain_priority);
             chain_priority = trig_priority;
@@ -506,7 +511,10 @@ private function match_memory_triggers(
         match chain_state {
           NotInChain =>
             if t.chain then {
-              chain_state = if is_some(match_result) then InChainWithMatch else InChainWithoutMatch;
+              chain_state = match match_result {
+                None()                          => InChainWithoutMatch,
+                Some(struct { hit = m_hit, _ }) => if m_hit == Hit_before then InChainWithBeforeMatch else InChainWithAfterMatch,
+              };
             } else {
               // `match_result` might have been from an existing match
               // that is not enabled anymore.
@@ -530,25 +538,47 @@ private function match_memory_triggers(
               chain_priority = max_trigger_priority;
             };
           },
-          InChainWithMatch =>
+          InChainWithBeforeMatch =>
             if t.chain then {
-              if is_none(match_result) then chain_state = InChainWithoutMatch;
+              chain_state = match match_result {
+                None()                          => InChainWithoutMatch,
+                Some(struct { hit = m_hit, _ }) => if m_hit == Hit_before then InChainWithBeforeMatch else InChainWithAfterMatch,
+              };
             } else {
-              // The chain ended.
+              // The chain ended; all earlier triggers in the chain had Hit_before.
               chain_state = NotInChain;
               chain_priority = max_trigger_priority;
               if is_mcontrol6_enabled(t, priv) then {
                 match match_result {
                   None() => (),
-                  Some(struct { tval, is_gva, hit = h, chain_priority = prio, priv = match_priv, _ }) => {
+                  Some(struct { tval, is_gva, hit = h, chain_priority = prio, priv = match_priv, _ }) =>
                     if h == hit & match_priv == priv & (is_none(matched_info) | prio > matched_prio) then {
                       matched_info = Some(t.action, i, tval, is_gva);
                       matched_prio = prio;
-                    }
-                  },
+                    },
                 }
               }
-            }
+            },
+          InChainWithAfterMatch =>
+            if t.chain then {
+              if is_none(match_result) then chain_state = InChainWithoutMatch;
+            } else {
+              // The chain ended, and at least one earlier trigger in the chain
+              // matched `after`, so `match_result` carries `Hit_imm_after` and
+              // the chain can only fire `after`.
+              chain_state = NotInChain;
+              chain_priority = max_trigger_priority;
+              if is_mcontrol6_enabled(t, priv) then {
+                match match_result {
+                  None() => (),
+                  Some(struct { tval, is_gva, hit = h, chain_priority = prio, priv = match_priv, _ }) =>
+                    if h == hit & match_priv == priv & (is_none(matched_info) | prio > matched_prio) then {
+                      matched_info = Some(t.action, i, tval, is_gva);
+                      matched_prio = prio;
+                    },
+                }
+              }
+            },
         }
       },
       _ => {
@@ -837,7 +867,7 @@ function find_highest_priority_pending_trigger(priv : Privilege) -> option(pendi
 // Should be called on a (potentially) chain-terminating trigger.
 private function new_chain_state(s : MControl6) -> loop_chain_state = {
   assert(not(s.chain));
-  if is_some(s.match_info) then InChainWithMatch else InChainWithoutMatch
+  if is_some(s.match_info) then InChainWithAfterMatch else InChainWithoutMatch
 }
 
 function update_triggers() -> unit = {
@@ -876,16 +906,17 @@ function update_triggers() -> unit = {
   foreach (i from num_triggers - 1 downto 0) {
     match triggers[i] {
       T_mcontrol6(s) => match chain_state {
-        InChainWithoutMatch => if s.chain then {                                // part of same unmatched chain
-                                 triggers[i] = T_mcontrol6({s with match_info = None()})
-                               } else chain_state = new_chain_state(s),
-        InChainWithMatch    => if s.chain then {
-                                 assert(is_some(s.match_info))                  // part of same matched chain
-                               } else chain_state = new_chain_state(s),
-        NotInChain          => if s.chain then {                                // badly terminated chain
-                                 triggers[i] = T_mcontrol6({s with match_info = None()}); // badly terminated chains will not fire
-                                 chain_state = InChainWithoutMatch;
-                               } else chain_state = new_chain_state(s),
+        InChainWithoutMatch   => if s.chain then {                                // part of same unmatched chain
+                                   triggers[i] = T_mcontrol6({s with match_info = None()})
+                                 } else chain_state = new_chain_state(s),
+        InChainWithBeforeMatch => internal_error(__FILE__, __LINE__, "Unexpected InChainWithBeforeMatch in update_triggers."),
+        InChainWithAfterMatch => if s.chain then {
+                                   assert(is_some(s.match_info))                  // part of same matched chain
+                                 } else chain_state = new_chain_state(s),
+        NotInChain            => if s.chain then {                                // badly terminated chain
+                                   triggers[i] = T_mcontrol6({s with match_info = None()}); // badly terminated chains will not fire
+                                   chain_state = InChainWithoutMatch;
+                                 } else chain_state = new_chain_state(s),
       },
       _  => chain_state = NotInChain,
     }

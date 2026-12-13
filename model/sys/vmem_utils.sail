@@ -397,30 +397,29 @@ function get_transformed_data_addr(base : regidx, offset : xlenbits, access : Me
   }
 }
 
-// Zimt "load tag" operation of the implicit tag check of a regular load
-// or store. Its address is not determined by the instruction, so it is an
-// implicit access and, unlike vmem_read_addr, it is not matched by
-// triggers. Tag loads are single bytes, so they are never misaligned or
-// split.
-function vmem_read_implicit_tag(vaddr : virtaddr, access_info : AccessInfo) -> result(bits(8), ExecutionResult) =
+// Zimt "load tag" operation of checktag. Per riscv-memory-tagging
+// issue #142, checktag does not match Sdtrig load or store triggers
+// (whereas the load tag operation of a checked regular load or store
+// goes through vmem_read_addr and matches load triggers at mc_tag_va).
+// Tag loads are single bytes, so they are never misaligned or split.
+function vmem_read_tag(vaddr : virtaddr, access_info : AccessInfo) -> result(bits(8), ExecutionResult) =
   match translate_and_read_value(vaddr, 1, Load(Tag), access_info, false, false, false) {
     Ok(_, data) => Ok(data),
     Err(e)      => Err(e),
   }
 
-// The read and the write of the read-modify-write of a Zimt "store tag"
-// operation with mc_tag_width = 4 (settag). Both are checked as
-// Store(Tag) accesses, so they raise store/AMO faults. Like the accesses
-// of an AMO, they are not matched by triggers here: zimt_store_mc_tag
-// matches the triggers of the whole read-modify-write. Tag bytes are
-// never misaligned or split.
+// Zimt "store tag" operations of settag (the read-modify-write of a
+// byte with mc_tag_width = 4, and the byte write with mc_tag_width = 8).
+// Both are checked as Store(Tag) accesses, so they raise store/AMO
+// faults, and per riscv-memory-tagging issue #142 settag never matches
+// Sdtrig load or store triggers. Tag bytes are never misaligned or split.
 function vmem_read_tag_rmw(vaddr : virtaddr, access_info : AccessInfo) -> result(bits(8), ExecutionResult) =
   match translate_and_read_value(vaddr, 1, Store(Tag), access_info, false, false, false) {
     Ok(_, data) => Ok(data),
     Err(e)      => Err(e),
   }
 
-function vmem_write_tag_rmw(vaddr : virtaddr, data : bits(8), access_info : AccessInfo) -> result(unit, ExecutionResult) =
+function vmem_write_tag(vaddr : virtaddr, data : bits(8), access_info : AccessInfo) -> result(unit, ExecutionResult) =
   match translate_and_write_value(vaddr, 1, data, Store(Tag), access_info, false, false, false) {
     Ok(_)  => Ok(()),
     Err(e) => Err(e),

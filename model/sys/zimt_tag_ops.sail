@@ -13,11 +13,13 @@
 // address va lives at
 //   mc_tag_va = VITT_BASE + (((va >> 4) * mc_tag_width) >> 3)
 // i.e. two 4-bit tags packed per byte, or one 8-bit tag per byte.
-// Tag loads/stores flow through vmem_read_addr/vmem_write_addr with
-// the Tag payload (the read-modify-write of a 4-bit tag through
-// vmem_read_tag_rmw/vmem_write_tag_rmw), so page faults and access
-// faults on the tag table are reported against the tag virtual address
-// as required. They are single bytes, so they never raise
+// Checked regular loads and stores match Sdtrig load triggers at
+// mc_tag_va on each distinct tag byte read (per riscv-memory-tagging
+// issue #142) and read the byte via vmem_read_tag, while checktag and
+// settag go through vmem_read_tag, vmem_read_tag_rmw and vmem_write_tag
+// without trigger matching, so page faults and access faults on the tag
+// table are reported against the tag virtual address as required. They
+// are single bytes, so they never raise
 // address-misaligned exceptions: "such operations must not raise
 // misaligned exception" (the resolution of riscv-memory-tagging issue
 // #60; the settag exceptions text that allows one without misaligned
@@ -70,18 +72,14 @@ function zimt_tag_byte_addr(vitt : xlenbits, chunk : xlenbits, mode : MemTagging
 // around from the last chunk of the address space to chunk 0.
 function zimt_chunk(va : xlenbits, i : nat) -> xlenbits = (va + to_bits_truncate(xlen, 16 * i)) >> 4
 
-// Perform a "load tag" operation for one memory chunk, with the
-// translation context of `access_info`. The tag loads of the implicit
-// check of a regular load/store (`implicit`) are implicit accesses that
-// are not matched by triggers.
+// Perform a "load tag" operation for one memory chunk of checktag, with
+// the translation context of `access_info`. Per riscv-memory-tagging
+// issue #142, checktag never matches Sdtrig load or store triggers.
 function zimt_load_mc_tag(vitt : xlenbits, chunk : xlenbits, mode : MemTaggingMode,
-                          access_info : AccessInfo, implicit : bool)
+                          access_info : AccessInfo)
   -> result(bits(8), ExecutionResult) = {
   let (tag_va, upper_nibble) = zimt_tag_byte_addr(vitt, chunk, mode);
-  let loaded : result(bits(8), ExecutionResult) =
-    if implicit then vmem_read_implicit_tag(Virtaddr(tag_va), access_info)
-    else vmem_read_addr(Virtaddr(tag_va), 1, Load(Tag), access_info, false, false, false);
-  match loaded {
+  match vmem_read_tag(Virtaddr(tag_va), access_info) {
     Err(e) => Err(e),
     Ok(byte) => Ok(match mode {
       MT_MODE_Tag4 => if upper_nibble then zero_extend(byte[7 .. 4]) else zero_extend(byte[3 .. 0]),
@@ -96,39 +94,23 @@ function zimt_load_mc_tag(vitt : xlenbits, chunk : xlenbits, mode : MemTaggingMo
 // of the store tag operation, so it is checked like the write (address
 // translation, PMP and PMA as a Store(Tag) access) and raises store/AMO
 // faults: "settag can raise store page fault or access fault depending
-// on how tag storage is organized." Like an AMO, the read-modify-write
-// is matched by triggers as a whole: store address triggers before it,
-// so that they take priority over its exceptions and precede its PTE
-// A/D updates, and store data triggers on the byte written, after it.
-// The read is not matched by load triggers, so the triggers that
-// settag matches do not depend on mc_tag_width.
+// on how tag storage is organized." Per riscv-memory-tagging issue #142,
+// settag never matches Sdtrig load or store triggers.
 function zimt_store_mc_tag(vitt : xlenbits, chunk : xlenbits, mc_tag : bits(8), mode : MemTaggingMode)
   -> result(unit, ExecutionResult) = {
   let (tag_va, upper_nibble) = zimt_tag_byte_addr(vitt, chunk, mode);
   let access_info = default_access_info(Store(Tag));
   match mode {
     MT_MODE_Tag4 => {
-      match match_memory_trigger_before(cur_privilege, TriggerAddress(TriggerAddress_Store, tag_va, 1), access_is_gva(access_info)) {
-        Some(pti) => return Err(PendingTrigger(pti)),
-        None()    => (),
-      };
       let byte : bits(8) = match vmem_read_tag_rmw(Virtaddr(tag_va), access_info) {
         Err(e) => return Err(e),
         Ok(b)  => b,
       };
       let value : bits(8) = if upper_nibble then [byte with 7 .. 4 = mc_tag[3 .. 0]]
                             else [byte with 3 .. 0 = mc_tag[3 .. 0]];
-      match vmem_write_tag_rmw(Virtaddr(tag_va), value, access_info) {
-        Err(e) => return Err(e),
-        Ok(()) => (),
-      };
-      match_memory_trigger_after(cur_privilege, TriggerStore(tag_va, value, 1), access_is_gva(access_info));
-      Ok(())
+      vmem_write_tag(Virtaddr(tag_va), value, access_info)
     },
-    _ => match vmem_write_addr(Virtaddr(tag_va), 1, mc_tag, Store(Tag), access_info, false, false, false) {
-      Err(e) => Err(e),
-      Ok(_)  => Ok(()),
-    },
+    _ => vmem_write_tag(Virtaddr(tag_va), mc_tag, access_info),
   }
 }
 
@@ -147,8 +129,13 @@ function without_transformed_instruction(e : ExecutionResult) -> ExecutionResult
 
 // Check the tags of the chunks that the bytes first .. last overlap
 // against `expected`, in increasing address order; returns None() on
-// success, or the resulting trap. The tag loads have the translation
-// context of the checked access.
+// success, or the resulting trap or pending trigger. Each distinct tag
+// byte is read once (consecutive 4-bit chunks 2k and 2k + 1 share a byte)
+// and matched as an individual 1-byte load at mc_tag_va (riscv-memory-
+// tagging issue #142); re-matching `trigger_payload` after the tag
+// address trigger makes [va, mc_tag_va] and [mc_tag_va, va] `before`
+// trigger chains symmetric in priority over tag-load faults and tag
+// mismatches.
 function zimt_check_chunks(
   vitt : xlenbits,
   first : xlenbits,
@@ -156,15 +143,40 @@ function zimt_check_chunks(
   expected : bits(8),
   mode : MemTaggingMode,
   access_info : AccessInfo,
+  trigger_payload : MemoryTriggerPayload,
 ) -> option(ExecutionResult) = {
+  let is_gva = access_is_gva(access_info);
   // The number of chunks after the first one (the bytes may wrap around
   // the end of the address space).
   let nchunks = unsigned((last - [first with 3 .. 0 = zeros()]) >> 4);
+  var prev_tag : option((xlenbits, bits(8))) = None();
   foreach (i from 0 to nchunks) {
-    match zimt_load_mc_tag(vitt, zimt_chunk(first, i), mode, access_info, true) {
-      Err(e) => return Some(without_transformed_instruction(e)),
-      Ok(mc_tag) => if mc_tag != expected then return Some(trap(make_mem_tag_exception(access_info.as_guest))),
-    }
+    let (tag_va, upper_nibble) = zimt_tag_byte_addr(vitt, zimt_chunk(first, i), mode);
+    let byte : bits(8) = match prev_tag {
+      Some(prev_va, prev_byte) if prev_va == tag_va => prev_byte,
+      _ => {
+        match match_memory_trigger_before(cur_privilege, TriggerAddress(TriggerAddress_Load, tag_va, 1), is_gva) {
+          Some(pti) => return Some(PendingTrigger(pti)),
+          None()    => (),
+        };
+        match match_memory_trigger_before(cur_privilege, trigger_payload, is_gva) {
+          Some(pti) => return Some(PendingTrigger(pti)),
+          None()    => (),
+        };
+        let b : bits(8) = match vmem_read_tag(Virtaddr(tag_va), access_info) {
+          Err(e) => return Some(without_transformed_instruction(e)),
+          Ok(b)  => b,
+        };
+        match_memory_trigger_after(cur_privilege, TriggerLoadData(tag_va, b, 1), is_gva);
+        prev_tag = Some(tag_va, b);
+        b
+      },
+    };
+    let mc_tag : bits(8) = match mode {
+      MT_MODE_Tag4 => if upper_nibble then zero_extend(byte[7 .. 4]) else zero_extend(byte[3 .. 0]),
+      _            => byte,
+    };
+    if mc_tag != expected then return Some(trap(make_mem_tag_exception(access_info.as_guest)));
   };
   None()
 }
@@ -433,13 +445,14 @@ function zimt_vitt_protected(vaddr, width, access, access_info) = {
 // With first-stage paging, an LR/SC or AMO over two pages is not checked:
 // the model never splits it, and it faults without accessing memory.
 // A vector instruction checks each active element (or segment field)
-// access in order: a data address trigger fires before the tag check
-// (taking a breakpoint with vstart = i even on fault-only-first loads),
-// while a tag mismatch or tag-load fault traps with vstart = i, except on
-// fault-only-first loads where element 0 traps (vl unmodified) and element
-// i > 0 suppresses the trap and trims vl = i; inactive (masked-off,
-// prestart, or tail) elements perform neither memory accesses nor tag
-// checks (riscv-memory-tagging issue #134).
+// access in order: a data address trigger or a load address trigger on
+// mc_tag_va fires before the tag comparison (taking a breakpoint with
+// vstart = i even on fault-only-first loads), while a tag mismatch or
+// tag-load fault traps with vstart = i, except on fault-only-first loads
+// where element 0 traps (vl unmodified) and element i > 0 suppresses the
+// trap and trims vl = i; inactive (masked-off, prestart, or tail)
+// elements perform neither memory accesses nor tag checks
+// (riscv-memory-tagging issues #134 and #142).
 //
 // The val declaration (with the type) is in vmem_utils.sail, where
 // vmem_read_explicit/vmem_write_explicit invoke this hook; the AMOs and
@@ -478,8 +491,11 @@ function zimt_implicit_check(base, raw_addr, vaddr, width, access, access_info, 
   // Load/store address breakpoints have higher priority than the
   // exceptions of the memory accesses of the instruction, so the
   // triggers of the data access are matched before its pages are
-  // translated and the tags are loaded. vmem_read_addr/vmem_write_addr
-  // match the same payload again, which gives the same result.
+  // translated and the tags are loaded. Without first-stage paging, tag
+  // loads and checks intentionally precede the misaligned check of the
+  // data access (pending resolution of riscv-memory-tagging issue #126),
+  // whereas with first-stage paging pre-translation misaligned faults and
+  // data translation faults precede the tag check.
   match match_memory_trigger_before(cur_privilege, trigger_payload, access_is_gva(access_info)) {
     Some(pti) => return Some(PendingTrigger(pti)),
     None()    => (),
@@ -488,7 +504,7 @@ function zimt_implicit_check(base, raw_addr, vaddr, width, access, access_info, 
   let expected = mc_tag_of_pointer_tag(extract_pointer_tag(raw_addr, w), mode);
   let va = bits_of(vaddr);
   let last = va + to_bits(xlen, width - 1);
-  if not(first_stage_paging) then return zimt_check_chunks(vitt, va, last, expected, mode, access_info);
+  if not(first_stage_paging) then return zimt_check_chunks(vitt, va, last, expected, mode, access_info, trigger_payload);
 
   // A misaligned exception (with the setting of LR/SC for them) comes
   // before the translation, as in vmem_read_addr/vmem_write_addr and the
@@ -511,8 +527,10 @@ function zimt_implicit_check(base, raw_addr, vaddr, width, access, access_info, 
   // The pages are translated in the order of the split access of
   // vmem_read_addr/vmem_write_addr, so that with Svadu the A/D updates
   // are those of the access when one of its pages faults. A store that
-  // then fails the tag check keeps the D bits that its translations set,
-  // as when it fails the PMP/PMA checks that follow them.
+  // then fails the tag check or takes a tag-load breakpoint keeps the D
+  // bits that its translations set, as when it fails the PMP/PMA checks
+  // that follow them. Tag loads themselves run in increasing address
+  // order (page0 then page1) regardless of sys_misaligned_order_decreasing.
   let page1_first = hi_bytes != 0 & sys_misaligned_order_decreasing;
   let first_page : ext_ptw = match translateAddr(Virtaddr(if page1_first then va1 else va), access, eff_priv) {
     Ok(_, _, ext) => ext,
@@ -533,12 +551,12 @@ function zimt_implicit_check(base, raw_addr, vaddr, width, access, access_info, 
     None()  => (),
   };
   if not(zimt_supervisor_to_user(page0, eff_priv)) then {
-    match zimt_check_chunks(vitt, va, va1_raw - 1, expected, mode, access_info) {
+    match zimt_check_chunks(vitt, va, va1_raw - 1, expected, mode, access_info, trigger_payload) {
       Some(e) => return Some(e),
       None()  => (),
     }
   };
   if hi_bytes != 0 & not(zimt_supervisor_to_user(page1, eff_priv))
-  then zimt_check_chunks(vitt, va1, va1 + to_bits_truncate(xlen, hi_bytes - 1), expected, mode, access_info)
+  then zimt_check_chunks(vitt, va1, va1 + to_bits_truncate(xlen, hi_bytes - 1), expected, mode, access_info, trigger_payload)
   else None()
 }

@@ -1,13 +1,14 @@
-// Self-checking test for the faults and triggers of the Zimt settag
-// instruction (v0.2, DRAFT): its store tag operations, including the read
-// of a 4-bit tag's read-modify-write, are checked as stores and raise
-// store/AMO faults; tag memory must be readable, writable and idempotent;
-// and the read-modify-write is matched by triggers like an AMO: store
-// address triggers before it, store data triggers after it, and no load
-// triggers. Runs in M-mode with mseccfg.MT_MODE enabled around each
-// settag and the Smvatag tag table; in sections 4, 5, 7 and 9 the tag
-// accesses are translated with Sv39 through MPRV (MPP = S). The
-// zimt_settag.json override adds a write-only memory region.
+// Self-checking test for the faults and trigger non-matching of the Zimt
+// settag and checktag instructions (v0.2, DRAFT): settag's store tag
+// operations, including the read of a 4-bit tag's read-modify-write, are
+// checked as stores and raise store/AMO faults; tag memory must be
+// readable, writable and idempotent; and per riscv-memory-tagging issue
+// #142, neither settag nor checktag matches Sdtrig load or store triggers
+// (address or data, at the chunk address or at mc_tag_va). Runs in M-mode
+// with mseccfg.MT_MODE enabled around each tag op and the Smvatag tag
+// table; in sections 4, 5, 7 and 9 the tag accesses are translated with
+// Sv39 through MPRV (MPP = S). The zimt_settag.json override adds a
+// write-only memory region.
 //
 // NOTE: the CSR address of mvitt is a PLACEHOLDER; the draft
 // specification has not allocated CSR addresses yet (see
@@ -28,8 +29,11 @@
 #define MENVCFG_PBMTE    (1 << 62)
 
 #define CAUSE_BREAKPOINT       3
+#define CAUSE_LOAD_ACCESS      5
 #define CAUSE_STORE_ACCESS     7
 #define CAUSE_STORE_PAGE_FAULT 15
+#define CAUSE_SOFTWARE_CHECK   18
+#define SWCHECK_TVAL_MEM_TAG   4
 
 // The write-only memory region of zimt_settag.json.
 #define WRITE_ONLY_REGION 0x70000000
@@ -48,7 +52,8 @@
 #define MCONTROL6        ((6 << 60) | (1 << 6))
 #define MCONTROL6_LOAD   (MCONTROL6 | 1)
 #define MCONTROL6_STORE  (MCONTROL6 | 2)
-// Store data, 8 bits (select = data, size = 8-bit).
+// Load/store data, 8 bits (select = data, size = 8-bit).
+#define MCONTROL6_LOAD_DATA8  (MCONTROL6_LOAD | (1 << 21) | (1 << 16))
 #define MCONTROL6_STORE_DATA8 (MCONTROL6_STORE | (1 << 21) | (1 << 16))
 #define MSTATUS_MIE      (1 << 3)
 
@@ -71,19 +76,37 @@
 #define INVALID_VA       0x100000000
 #define CLEAN_ALIAS      0x140000000
 
-// settag is encoded directly (Zimop MOP.RR.0, SYSTEM opcode, funct3 100)
-// since toolchains do not support Zimt yet. rs1 is a register number.
+// settag (MOP.RR.0) and checktag (MOP.RR.1) are encoded directly since
+// toolchains do not support Zimt yet. rs1 is a register number.
 .macro settag rs1, imm4
   .4byte ((0x41 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
 .endm
+.macro checktag rs1, imm4
+  .4byte ((0x43 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
+.endm
 
-// settag of x5 (t0) with chunk count 0, with memory tagging enabled in
-// M-mode only around it (4-bit tags, or mt_mode): the other loads and
-// stores are not tag checked.
-.macro settag_t0 mt_mode=MT_MODE_TAG4
+// settag or checktag of x5 (t0) with chunk count \imm4, with memory
+// tagging enabled in M-mode only around it (4-bit tags, or mt_mode): the
+// other loads and stores are not tag checked. Follow the tag op with a
+// 4-byte nop so an unexpected `after` trigger skips a 4-byte instruction.
+.macro settag_t0 mt_mode=MT_MODE_TAG4, imm4=0
   li t6, (\mt_mode << MT_MODE_SHIFT)
   csrs CSR_MSECCFG, t6
-  settag 5, 0
+  .option push
+  .option norvc
+  settag 5, \imm4
+  nop
+  .option pop
+  csrc CSR_MSECCFG, t6
+.endm
+.macro checktag_t0 mt_mode=MT_MODE_TAG4, imm4=0
+  li t6, (\mt_mode << MT_MODE_SHIFT)
+  csrs CSR_MSECCFG, t6
+  .option push
+  .option norvc
+  checktag 5, \imm4
+  nop
+  .option pop
   csrc CSR_MSECCFG, t6
 .endm
 
@@ -230,10 +253,9 @@ main:
     bne s3, t3, fail
 
     // ------------------------------------------------------------------
-    // 7. A store address trigger on the tag byte takes priority over the
-    //    store page fault of a 4-bit settag (tag byte in the invalid
-    //    page, MPRV with MPP = S): breakpoint exception on the tag
-    //    address.
+    // 7. Store address triggers never match settag (issue #142): neither
+    //    at mc_tag_va (mapped or invalid page, 4-bit or 7-bit tags, 1 or
+    //    multiple chunks) nor at the chunk address in rs1.
     li t0, (5 << 60) | 0x10
     li t3, INVALID_VA
     csrw CSR_MVITT, t3
@@ -247,14 +269,54 @@ main:
     li t4, MSTATUS_MPRV
     csrc mstatus, t4
     disarm_trigger
-    li t4, CAUSE_BREAKPOINT
+    li t4, CAUSE_STORE_PAGE_FAULT
     bne s2, t4, fail
     bne s3, t3, fail
 
+    csrw CSR_MVITT, t1
+    li t2, 0x3c
+    sb t2, 0(t1)
+    arm_trigger MCONTROL6_STORE, t1
+    li s2, 0
+    settag_t0 MT_MODE_TAG4, 3
+    disarm_trigger
+    bnez s2, fail
+    lbu t2, 0(t1)
+    li t3, 0x5c
+    bne t2, t3, fail
+    lbu t2, 1(t1)
+    li t3, 0x55
+    bne t2, t3, fail
+    li t3, 0x10
+    arm_trigger MCONTROL6_STORE, t3
+    li s2, 0
+    settag_t0
+    disarm_trigger
+    bnez s2, fail
+
+    li t0, (0x5a << 57) | 0x10
+    addi t3, t1, 1
+    arm_trigger MCONTROL6_STORE, t3
+    li s2, 0
+    settag_t0 MT_MODE_TAG7, 1
+    disarm_trigger
+    bnez s2, fail
+    lbu t2, 1(t1)
+    li t4, 0x5a
+    bne t2, t4, fail
+    lbu t2, 2(t1)
+    bne t2, t4, fail
+    li t3, 0x10
+    arm_trigger MCONTROL6_STORE, t3
+    li s2, 0
+    settag_t0 MT_MODE_TAG7
+    disarm_trigger
+    bnez s2, fail
+
     // ------------------------------------------------------------------
-    // 8. The read of a 4-bit settag is not matched by load triggers: a
-    //    load address trigger on the tag byte does not fire, and the
-    //    upper half of the byte becomes the tag.
+    // 8. Load address and load data triggers never match settag (neither
+    //    the read of a 4-bit settag nor a 7-bit settag, at mc_tag_va or
+    //    at the chunk address).
     li t0, (5 << 60) | 0x10
     csrw CSR_MVITT, t1
     li t2, 0x3c
@@ -267,11 +329,33 @@ main:
     lbu t2, 0(t1)
     li t3, 0x5c
     bne t2, t3, fail
+    li t2, 0x3c
+    sb t2, 0(t1)
+    arm_trigger MCONTROL6_LOAD_DATA8, t2
+    li s2, 0
+    settag_t0
+    nop
+    disarm_trigger
+    bnez s2, fail
+    li t3, 0x10
+    arm_trigger MCONTROL6_LOAD, t3
+    li s2, 0
+    settag_t0
+    disarm_trigger
+    bnez s2, fail
+    li t0, (0x5a << 57) | 0x10
+    addi t3, t1, 1
+    arm_trigger MCONTROL6_LOAD, t3
+    li s2, 0
+    settag_t0 MT_MODE_TAG7
+    disarm_trigger
+    bnez s2, fail
 
     // ------------------------------------------------------------------
-    // 9. With Svadu, a store address trigger on the tag byte of a 4-bit
-    //    settag fires before any PTE update: in the clean alias of the
-    //    image (D = 0), D stays 0. Without the trigger, settag sets it.
+    // 9. With Svadu, a store address trigger on the tag byte does not
+    //    intercept settag (D becomes 1 and the tag is written); and a
+    //    store data trigger on the byte that settag writes does not fire
+    //    for 4-bit or 7-bit tags.
     li t0, (5 << 60) | 0x10
     la t3, root_table
     li t4, ((IMAGE_BASE >> 12) << 10) | PTE_RW_AV
@@ -282,6 +366,8 @@ main:
     li t3, CLEAN_ALIAS - IMAGE_BASE
     add t3, t3, t1
     csrw CSR_MVITT, t3
+    li t2, 0x3c
+    sb t2, 0(t1)
     arm_trigger MCONTROL6_STORE, t3
     li t4, MSTATUS_MPP
     csrc mstatus, t4
@@ -292,56 +378,111 @@ main:
     li t4, MSTATUS_MPRV
     csrc mstatus, t4
     disarm_trigger
-    li t4, CAUSE_BREAKPOINT
-    bne s2, t4, fail
-    bne s3, t3, fail
-    la t4, root_table
-    ld t4, 5 * 8(t4)
-    andi t4, t4, PTE_D
-    bnez t4, fail
-    li t4, MSTATUS_MPP
-    csrc mstatus, t4
-    li t4, MSTATUS_MPRV | MSTATUS_MPP_S
-    csrs mstatus, t4
-    li s2, 0
-    settag_t0
-    li t4, MSTATUS_MPRV
-    csrc mstatus, t4
     bnez s2, fail
     la t4, root_table
     ld t4, 5 * 8(t4)
     andi t4, t4, PTE_D
     beqz t4, fail
+    lbu t2, 0(t1)
+    li t4, 0x5c
+    bne t2, t4, fail
 
-    // ------------------------------------------------------------------
-    // 10. A store data trigger on the byte that a 4-bit settag writes
-    //    fires after the settag, as for an AMO: the tag is stored and
-    //    mepc is the next instruction, which the trap handler skips.
-    li t0, (5 << 60) | 0x10
     csrw CSR_MVITT, t1
     li t2, 0x3c
     sb t2, 0(t1)
     li t3, 0x5c
     arm_trigger MCONTROL6_STORE_DATA8, t3
     li s2, 0
-    li s4, 0
-    li t6, (MT_MODE_TAG4 << MT_MODE_SHIFT)
-    csrs CSR_MSECCFG, t6
-    settag 5, 0
-after_settag:
-    // A 4-byte nop, which the trap handler skips.
-    .option push
-    .option norvc
+    settag_t0
     nop
-    .option pop
-    csrc CSR_MSECCFG, t6
     disarm_trigger
-    li t4, CAUSE_BREAKPOINT
-    bne s2, t4, fail
-    la t4, after_settag
-    bne s4, t4, fail
+    bnez s2, fail
     lbu t2, 0(t1)
     bne t2, t3, fail
+
+    li t0, (0x5a << 57) | 0x10
+    sb zero, 1(t1)
+    li t3, 0x5a
+    arm_trigger MCONTROL6_STORE_DATA8, t3
+    li s2, 0
+    settag_t0 MT_MODE_TAG7
+    nop
+    disarm_trigger
+    bnez s2, fail
+    lbu t2, 1(t1)
+    bne t2, t3, fail
+
+    // ------------------------------------------------------------------
+    // 10. checktag never matches load or store triggers (address or data,
+    //     at mc_tag_va or at the chunk address, for 4-bit and 7-bit tags,
+    //     whether matching, mismatching, or faulting on mc_tag_va).
+    csrw CSR_MVITT, t1
+    li t2, 0x5c
+    sb t2, 0(t1)
+    li t2, 0x55
+    sb t2, 1(t1)
+    li t0, (5 << 60) | 0x10
+    arm_trigger MCONTROL6_LOAD, t1
+    li s2, 0
+    checktag_t0 MT_MODE_TAG4, 2
+    disarm_trigger
+    bnez s2, fail
+    li t3, 0x10
+    arm_trigger MCONTROL6_LOAD, t3
+    li s2, 0
+    checktag_t0
+    disarm_trigger
+    bnez s2, fail
+    li t3, 0x5c
+    arm_trigger MCONTROL6_LOAD_DATA8, t3
+    li s2, 0
+    checktag_t0
+    nop
+    disarm_trigger
+    bnez s2, fail
+    arm_trigger MCONTROL6_STORE, t1
+    li s2, 0
+    checktag_t0
+    disarm_trigger
+    bnez s2, fail
+
+    li t0, (6 << 60) | 0x10
+    arm_trigger MCONTROL6_LOAD, t1
+    li s2, 0
+    checktag_t0
+    disarm_trigger
+    li t4, CAUSE_SOFTWARE_CHECK
+    bne s2, t4, fail
+    li t4, SWCHECK_TVAL_MEM_TAG
+    bne s3, t4, fail
+
+    li t3, UNMAPPED_TAG_TABLE
+    csrw CSR_MVITT, t3
+    arm_trigger MCONTROL6_LOAD, t3
+    li s2, 0
+    checktag_t0
+    disarm_trigger
+    li t4, CAUSE_LOAD_ACCESS
+    bne s2, t4, fail
+    bne s3, t3, fail
+
+    csrw CSR_MVITT, t1
+    li t2, 0x5a
+    sb t2, 1(t1)
+    li t0, (0x5a << 57) | 0x10
+    addi t3, t1, 1
+    arm_trigger MCONTROL6_LOAD, t3
+    li s2, 0
+    checktag_t0 MT_MODE_TAG7
+    disarm_trigger
+    bnez s2, fail
+    li t3, 0x5a
+    arm_trigger MCONTROL6_LOAD_DATA8, t3
+    li s2, 0
+    checktag_t0 MT_MODE_TAG7
+    nop
+    disarm_trigger
+    bnez s2, fail
 
     call cleanup
 

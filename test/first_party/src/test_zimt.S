@@ -51,9 +51,10 @@
 #define MSTATUS_MPRV         (1 << 17)
 #define MSTATUS_GVA          (1 << 38)
 #define MSTATUS_MPV          (1 << 39)
-// mcontrol6 (type 6) trigger matching M-mode load addresses, with the
-// breakpoint action.
+// mcontrol6 (type 6) triggers matching M-mode load or store addresses,
+// with the breakpoint action.
 #define MCONTROL6_M_LOAD     ((6 << 60) | (1 << 6) | 1)
+#define MCONTROL6_M_STORE    ((6 << 60) | (1 << 6) | 2)
 
 .global main
 main:
@@ -280,28 +281,71 @@ main:
     la t3, record_trap
     csrw mtvec, t3
     li s2, 0
-    //    a. the tag loads of an implicit check are not matched by
-    //       triggers: with an M-mode load address trigger on the tag
-    //       byte of data_buf (M-mode breakpoints need mstatus.MIE = 1),
-    //       a load through a matching pointer does not trap,
+    //    a. the tag loads of an implicit check match Sdtrig load triggers
+    //       at mc_tag_va, whereas checktag, settag and unchecked accesses
+    //       do not (riscv-memory-tagging issue #142): with an M-mode load
+    //       address trigger on the tag byte of data_buf (M-mode
+    //       breakpoints need mstatus.MIE = 1), checked loads and stores
+    //       take a breakpoint at mc_tag_va without writing rd or memory,
     la t2, data_buf
     csrr t3, CSR_MVITT
     srli t4, t2, 5
-    add t3, t3, t4         // tag byte of chunk 0 of data_buf
+    add a4, t3, t4         // a4 = mc_tag_va of chunk 0 of data_buf
     csrw tselect, zero
-    csrw tdata2, t3
+    csrw tdata2, a4
     li t3, MCONTROL6_M_LOAD
     csrw tdata1, t3
     csrsi mstatus, MSTATUS_MIE
     li t0, 5
     slli t0, t0, 60
     or t0, t0, t2          // t0 = data_buf tagged with 5
+    li t4, 0x1234
     ld t4, 0(t0)
+    li t3, CAUSE_BREAKPOINT
+    bne s2, t3, fail
+    bne s3, a4, fail
+    li t3, 0x1234
+    bne t4, t3, fail
+    li s2, 0
+    addtag 6, 5, 3         // t1 = data_buf tagged with 8 (mismatching)
+    ld t4, 0(t1)
+    li t3, CAUSE_BREAKPOINT
+    bne s2, t3, fail
+    bne s3, a4, fail
+    li s2, 0
+    li t4, 0x99
+    sd t4, 0(t0)
+    li t3, CAUSE_BREAKPOINT
+    bne s2, t3, fail
+    bne s3, a4, fail
+    mv s8, sp
+    mv sp, t2
+    li s2, 0
+    ld t4, 0(sp)           // sp-based access is unchecked: no tag load
+    mv sp, s8
     bnez s2, fail
+    bnez t4, fail          // sd above did not write data_buf
+    checktag 5, 0          // checktag and settag never match triggers
+    settag 5, 0
+    bnez s2, fail
+    csrw tdata1, zero
+    li t3, MCONTROL6_M_STORE
+    csrw tdata1, t3
+    ld t4, 0(t0)           // store trigger does not match load tag op
+    sd zero, 0(t0)
+    checktag 5, 0
+    settag 5, 0
+    bnez s2, fail
+    csrw tdata1, zero
+    li t3, MCONTROL6_M_LOAD
+    csrw tdata1, t3
     //    b. a data address breakpoint has priority over the tag check:
     //       with the trigger on data_buf, a load through a mismatching
     //       pointer takes the breakpoint.
+    li s2, 0
     csrw tdata2, t2
+    checktag 5, 0          // checktag at data_buf also does not match
+    bnez s2, fail
     addtag 6, 5, 3         // t1 = data_buf tagged with 8
     ld t4, 0(t1)
     li t3, CAUSE_BREAKPOINT

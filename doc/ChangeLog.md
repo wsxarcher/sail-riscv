@@ -12,7 +12,10 @@
     `settag` and checked regular loads/stores; under first-stage paging
     once translation identifies a tagged-data page, with VITT-range
     checks suppressed on unchecked accesses while the mode's VITT CSR is
-    blocked) by mstateen0.MT and hstateen0.MT. CSR addresses, the
+    blocked) by mstateen0.MT and hstateen0.MT, and Sdtrig load trigger
+    matching on the load tag operations of checked regular loads and
+    stores at mc_tag_va (while checktag and settag do not match load or
+    store triggers). CSR addresses, the
     PTE.MTAG position (bit 58) and the MT bit position (bit 53) are
     placeholders pending allocation by the memory tagging TG
 
@@ -31,6 +34,7 @@
 
 - Important issues addressed and bugs fixed:
   - https://github.com/riscv/sail-riscv/issues/2199: the RCID and MCID fields in `srmcfg` were swapped
+  - Multi-access instructions that match a mixed-timing `mcontrol6` trigger chain (`after` followed by `before`) now fire the chain `after` retirement instead of during the later `before` check, and fault-only-first vector loads discard pending `mcontrol6` matches from a trimmed segment.
 
 # Release notes for version 0.17.1
 
