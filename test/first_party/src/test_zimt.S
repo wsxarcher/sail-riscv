@@ -6,12 +6,20 @@
 // model/extensions/Zimt/zimt_regs.sail).
 
 #define CSR_MSECCFG      0x747
+#define CSR_MENVCFG      0x30A
+#define CSR_MSTATEEN0    0x30C
 #define CSR_MTINST       0x34A
+#define CSR_SENVCFG      0x10A
 #define CSR_HENVCFG      0x60A
 #define CSR_MMTAGEXCL0   0x7C0
 #define CSR_MMTAGEXCL1   0x7C1
+#define CSR_SENVMTAGEXCL0 0x5C0
 #define CSR_MVITT        0x7C4
+#define CSR_SVITTU       0x5C3
 #define CSR_VSVITTS      0x6C2
+#define STATEEN0_MT      (1 << 53)
+#define MISA_SH          ((1 << 18) | (1 << 7))
+#define CAUSE_USER_ECALL 8
 
 // A tag table base in unmapped memory.
 #define UNMAPPED_TAG_TABLE 0x20000000
@@ -456,10 +464,111 @@ main:
     gentag 5
     bnez t0, fail
 
+    // ------------------------------------------------------------------
+    // 10. Dynamic disabling of S-mode via misa.S = 0 (issue #143):
+    //     While senvcfg.MT_MODE and menvcfg.MT_MODE are both Tag4 and
+    //     svittu/mvitt point to UNMAPPED_TAG_TABLE, clearing misa.S (and
+    //     misa.H) disables S-mode, forcing xMT_MODE = 00 in U-mode and for
+    //     MPRV = 1 with MPP = U. Re-enabling misa.S restores senvcfg.MT_MODE.
+    csrr s6, misa
+    li t0, MISA_SH
+    and t1, s6, t0
+    beqz t1, pass
+
+    li t0, STATEEN0_MT
+    csrs CSR_MSTATEEN0, t0
+    li t0, (MT_MODE_TAG4 << MT_MODE_SHIFT) | (PMM_PMLEN_7 << PMM_SHIFT)
+    csrw CSR_MENVCFG, t0
+    csrw CSR_SENVCFG, t0
+    li t0, ~0x8                    // permit only tag 3 in U-mode
+    csrw CSR_SENVMTAGEXCL0, t0
+    li t0, UNMAPPED_TAG_TABLE
+    csrw CSR_SVITTU, t0
+    csrw CSR_MVITT, t0
+
+    // Clear misa.S and misa.H; verify misa.S actually cleared (mutable_misa).
+    li t0, MISA_SH
+    csrc misa, t0
+    csrr t1, misa
+    li t2, (1 << 18)
+    and t1, t1, t2
+    bnez t1, 4f
+
+    // U-mode with misa.S = 0: gentag -> 0, addtag -> copy rs1, checktag/settag
+    // -> no-op, and ld/sd through tagged pointer are unchecked (using
+    // menvcfg.PMM = PMLEN_7).
+    la t0, u_misa_trap
+    csrw mtvec, t0
+    li s2, 0
+    li t0, MSTATUS_MPP
+    csrc mstatus, t0               // MPP = U
+    la t0, u_misa_s_off
+    csrw mepc, t0
+    mret
+1:  li t0, CAUSE_USER_ECALL
+    bne s2, t0, fail_misa
+
+    // M-mode MPRV = 1, MPP = U with mseccfg.MT_MODE = Tag4 and misa.S = 0:
+    // effective privilege U is still unchecked (mvitt is unmapped).
+    la t2, data_buf
+    li a4, 0x1122334455667788
+    sd a4, 0(t2)
+    la t0, record_trap
+    csrw mtvec, t0
+    li t0, (MT_MODE_TAG4 << MT_MODE_SHIFT) | (PMM_PMLEN_7 << PMM_SHIFT)
+    csrs CSR_MSECCFG, t0
+    li t0, MSTATUS_MPP | MSTATUS_MPV
+    csrc mstatus, t0
+    li t0, MSTATUS_MPRV
+    csrs mstatus, t0
+    li t0, (9 << 60)
+    or a1, t2, t0
+    li s2, 0
+    li t3, 0
+    ld t3, 0(a1)
+    bnez s2, fail_misa
+    bne t3, a4, fail_misa
+    sd zero, 0(a1)
+    li t0, MSTATUS_MPRV
+    csrc mstatus, t0
+    li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT)
+    csrc CSR_MSECCFG, t0
+
+    // Re-enable misa.S/H: senvcfg.MT_MODE = Tag4 is active again, so MPRV = 1
+    // with MPP = U now checks against svittu (unmapped -> load access fault).
+    csrw misa, s6
+    li t0, MSTATUS_MPP | MSTATUS_MPV
+    csrc mstatus, t0
+    li t0, MSTATUS_MPRV
+    csrs mstatus, t0
+    li s2, 0
+    ld t3, 0(a1)
+    li t0, MSTATUS_MPRV
+    csrc mstatus, t0
+    li t0, CAUSE_LOAD_ACCESS
+    bne s2, t0, fail_misa
+
+4:  csrw misa, s6
+    csrw CSR_MENVCFG, zero
+    csrw CSR_SENVCFG, zero
+    csrw CSR_SENVMTAGEXCL0, zero
+    csrw CSR_SVITTU, zero
+    csrw CSR_MVITT, s7
+    li t0, STATEEN0_MT
+    csrc CSR_MSTATEEN0, t0
+    csrw mtvec, s10
+
 pass:
     mv ra, s11
     li a0, 0
     ret
+fail_misa:
+    csrw misa, s6
+    li t0, MSTATUS_MPRV
+    csrc mstatus, t0
+    csrw CSR_MENVCFG, zero
+    csrw CSR_SENVCFG, zero
+    csrw mtvec, s10
 fail:
     // Disable memory tagging so the exit path is not tag-checked.
     li t0, (3 << MT_MODE_SHIFT)
@@ -494,6 +603,32 @@ record_trap:
     csrr s5, mstatus
     csrr t5, mepc
     addi t5, t5, 4
+    csrw mepc, t5
+    mret
+
+u_misa_s_off:
+    li t0, -1
+    gentag 5
+    bnez t0, 2f
+    la t2, data_buf
+    li t0, (0xb << 60)
+    or t1, t2, t0
+    li t3, 0
+    addtag 28, 6, 4                // t3 <- t1 unchanged
+    bne t3, t1, 2f
+    settag 6, 1
+    checktag 6, 1
+    ld t4, 0(t1)
+    sd t4, 0(t1)
+    ecall
+2:  .4byte 0
+
+.p2align 6
+u_misa_trap:
+    csrr s2, mcause
+    li t5, MSTATUS_MPP
+    csrs mstatus, t5
+    la t5, 1b
     csrw mepc, t5
     mret
 #else

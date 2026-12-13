@@ -32,7 +32,11 @@ function clause currentlyEnabled(Ext_Smvatag) = hartSupports(Ext_Smvatag) & curr
 // Zimt instructions at the given (effective) privilege:
 //   M    : mseccfg.MT_MODE
 //   HS/S : menvcfg.MT_MODE
-//   U    : senvcfg.MT_MODE
+//   U    : senvcfg.MT_MODE if S-mode is enabled, else MT_MODE_Disabled
+//          (unlike menvcfg.PMM in Smnpm, menvcfg.MT_MODE applies only to
+//          HS/S-mode; memory tagging is not supported in U-mode when
+//          S-mode is absent or disabled via misa.S: riscv-memory-tagging
+//          issue #143)
 //   VS   : henvcfg.MT_MODE
 //   VU   : senvcfg.MT_MODE
 // HLV*/HSV* executed from HU with effective privilege VU use
@@ -44,7 +48,7 @@ function get_mt_mode(priv : Privilege) -> MemTaggingMode = {
   match priv {
     Machine    => mt_mode(mseccfg[MT_MODE]),
     Supervisor => mt_mode(menvcfg[MT_MODE]),
-    User       => if currentlyEnabled(Ext_S) then mt_mode(read_senvcfg()[MT_MODE]) else mt_mode(menvcfg[MT_MODE]),
+    User       => if currentlyEnabled(Ext_S) then mt_mode(read_senvcfg()[MT_MODE]) else MT_MODE_Disabled,
     VirtualSupervisor => mt_mode(read_henvcfg()[MT_MODE]),
     VirtualUser       => mt_mode(read_senvcfg()[MT_MODE]),
   }

@@ -1,0 +1,181 @@
+{
+  "memory": {
+    "physaddr_bits": 32
+  },
+  "extensions": {
+    "S": {
+      "supported": false,
+      "mutable_misa": false
+    },
+    "U": {
+      "supported": true,
+      "mutable_misa": false
+    },
+    "H": {
+      "supported": false,
+      "mutable_misa": false
+    },
+    "Sha": {
+      "supported": false
+    },
+    "Shcounterenw": {
+      "supported": false
+    },
+    "Shgatpa": {
+      "supported": false
+    },
+    "Shlcofideleg": {
+      "supported": false
+    },
+    "Shtvala": {
+      "supported": false
+    },
+    "Shvsatpa": {
+      "supported": false
+    },
+    "Shvstvala": {
+      "supported": false
+    },
+    "Shvstvecd": {
+      "supported": false
+    },
+    "Ssccptr": {
+      "supported": false
+    },
+    "Ssccfg": {
+      "supported": false
+    },
+    "Sscounterenw": {
+      "supported": false
+    },
+    "Sscsrind": {
+      "supported": false
+    },
+    "Smcdeleg": {
+      "supported": false
+    },
+    "Ssnpm": {
+      "supported": false
+    },
+    "Ssstrict": {
+      "supported": false
+    },
+    "Sstc": {
+      "supported": false
+    },
+    "Sstvala": {
+      "supported": false
+    },
+    "Sstvecd": {
+      "supported": false
+    },
+    "Svbare": {
+      "supported": false
+    },
+    "Sv32": {
+      "supported": false
+    },
+    "Sv39": {
+      "supported": false
+    },
+    "Sv48": {
+      "supported": false
+    },
+    "Sv57": {
+      "supported": false
+    },
+    "Svade": {
+      "supported": false
+    },
+    "Svadu": {
+      "supported": false
+    },
+    "Svinval": {
+      "supported": false
+    },
+    "Svnapot": {
+      "supported": false
+    },
+    "Svpbmt": {
+      "supported": false
+    },
+    "Svrsw60t59b": {
+      "supported": false
+    },
+    "Svukte": {
+      "supported": false
+    },
+    "Svvptc": {
+      "supported": false
+    },
+    "Svatag": {
+      "supported": false
+    },
+    "Sdtrig": {
+      "num_triggers": 1,
+      "hcontext": {
+        "supported": false
+      },
+      "scontext": {
+        "supported": false
+      },
+      "textra": {
+        "supported": false
+      },
+      "triggers": [
+        {
+          "mcontrol6": {
+            "maskmax6": 31,
+            "address_select_matches_all_addresses": true,
+            "supported_address_access_sizes": {
+              "bits8": true,
+              "bits16": true,
+              "bits32": true,
+              "bits48": true,
+              "bits64": true,
+              "bits128": true
+            },
+            "supported_data_access_sizes": {
+              "bits8": true,
+              "bits16": true,
+              "bits32": true,
+              "bits48": false,
+              "bits64": false
+            },
+            "allowed_modes": {
+              "m": true,
+              "s": false,
+              "u": true,
+              "vs": false,
+              "vu": false
+            },
+            "allowed_accesses": "Allow_All",
+            "allow_chain": false,
+            "textra_cfg": {
+              "None": null
+            },
+            "tselects": [0]
+          }
+        }
+      ],
+      "mcontrol6": {
+        "max_chain_length": 0
+      }
+    },
+    "Stateen": {
+      "Ssstateen": {
+        "supported": false
+      },
+      "mstateen0": {
+        "ENVCFG": "CSRBit_ReadOnlyZero",
+        "CSRIND": "CSRBit_ReadOnlyZero",
+        "CONTEXT": "CSRBit_ReadOnlyZero",
+        "P1P13": "CSRBit_ReadOnlyZero",
+        "MT": "CSRBit_ReadOnlyZero"
+      },
+      "hstateen0": {
+        "MT": "CSRBit_ReadOnlyZero"
+      }
+    }
+  }
+}

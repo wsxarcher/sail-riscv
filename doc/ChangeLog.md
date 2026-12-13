@@ -15,9 +15,10 @@
     blocked) by mstateen0.MT and hstateen0.MT, and Sdtrig load trigger
     matching on the load tag operations of checked regular loads and
     stores at mc_tag_va (while checktag and settag do not match load or
-    store triggers). CSR addresses, the
-    PTE.MTAG position (bit 58) and the MT bit position (bit 53) are
-    placeholders pending allocation by the memory tagging TG
+    store triggers). Memory tagging is disabled in U-mode when S-mode is
+    not enabled (`menvcfg.MT_MODE` applies only to HS/S-mode). CSR
+    addresses, the PTE.MTAG position (bit 58) and the MT bit position
+    (bit 53) are placeholders pending allocation by the memory tagging TG
 
 - Updates to the [configuration file](../config/config.json.in):
   - The supported Zimt pointer tag widths can be specified, see
