@@ -334,8 +334,10 @@ function zimt_vitt_protected(vaddr, width, access, access_info) = {
 // checktag) defined by ISA to perform memory accesses"), with the scope
 // of the explicit memory accesses of pointer masking: scalar integer and
 // floating-point loads and stores, LR/SC, AMOs, the element accesses of
-// vector loads and stores, the store operations of cbo.zero (its whole
-// cache block), and HLV*/HSV*. A failing SC is checked like a store, as
+// vector loads and stores, the store operations of cbo.zero (every chunk
+// of its cache block, checked before the model's atomic write so no byte
+// is zeroed on failure; riscv-memory-tagging issue #132), and HLV*/HSV*.
+// A failing SC is checked like a store, as
 // its memory permission checks are made ("For the purposes of memory
 // protection, a failed SC.W may be treated like a store"). Not checked:
 // HLVX* (they "always generate unchecked loads"), prefetches (hints that

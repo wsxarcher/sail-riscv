@@ -42,10 +42,14 @@ function clause execute ZICBOZ(rs1) = {
     Ext_DataAddr_Error(e) => Ext_DataAddr_Check_Failure(e),
     Ext_DataAddr_OK(block_vaddr) => {
 
-      // Zimt: the store operations of the whole cache block are regular
-      // stores, so perform the implicit tag check, if one applies.
-      // X(rs1) carries the pointer_tag in its masked bits.
-      match zimt_implicit_check(rs1, rs1_val + negative_offset, block_vaddr, cache_block_size, access, access_info,
+      // Zimt: cbo.zero generates regular stores over the whole cache block,
+      // so check every 16-byte chunk in [block_vaddr, block_vaddr + cache_block_size - 1]
+      // against X(rs1)'s pointer_tag regardless of which chunk rs1 addresses
+      // (riscv-memory-tagging issue #132). On a mismatch or tag-load fault,
+      // the architecture allows an unspecified (potentially empty) subset of
+      // passing chunks to be zeroed before trapping; this model checks all
+      // chunks before the single atomic write below, zeroing none on failure.
+      match zimt_implicit_check(rs1, rs1_val, block_vaddr, cache_block_size, access, access_info,
                                 TriggerAddress(TriggerAddress_Store, bits_of(block_vaddr), cache_block_size)) {
         Some(e) => return e,
         None()  => (),

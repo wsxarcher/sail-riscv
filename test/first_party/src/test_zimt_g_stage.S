@@ -31,6 +31,10 @@
 #define SWCHECK_TVAL_MEM_TAG 4
 #define MSTATUS_MPP_S    (1 << 11)
 
+.macro cbo_zero rs1
+  .4byte ((4 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+
 // A guest physical gigapage that the G stage does not map.
 #define UNMAPPED_GPA     0x40000000
 
@@ -144,10 +148,52 @@ main:
     csrc mstatus, t5
     ld t4, 16(t2)
     bnez t4, fail
+    //    c2. cbo.zero checks all 4 chunks of the 64-byte block: matching
+    //        zeroes the block; a mismatch in chunk 3 with rs1 in chunk 1
+    //        raises a software-check exception (GVA = 0) and zeroes none,
+    csrr t4, CSR_VSVITTS
+    srli t5, t2, 5
+    add t4, t4, t5
+    li t5, 0x55
+    sb t5, 0(t4)
+    sb t5, 1(t4)
+    li t5, -1
+    .irp i, 0, 8, 16, 24, 32, 40, 48, 56
+    sd t5, \i(t2)
+    .endr
+    addi t6, t0, 20
+    li s2, 0
+    mprv_vs
+    cbo_zero 31
+    bnez s2, fail
+    li t5, MSTATUS_MPRV
+    csrc mstatus, t5
+    .irp i, 0, 8, 16, 24, 32, 40, 48, 56
+    ld t5, \i(t2)
+    bnez t5, fail
+    .endr
+    li t5, -1
+    .irp i, 0, 8, 16, 24, 32, 40, 48, 56
+    sd t5, \i(t2)
+    .endr
+    li t5, 0x75
+    sb t5, 1(t4)
+    li s2, 0
+    li s8, 0
+    mprv_vs
+    cbo_zero 31
+    expect_trap CAUSE_SOFTWARE_CHECK, t3, zero, 0
+    li t5, MSTATUS_MPRV
+    csrc mstatus, t5
+    .irp i, 0, 8, 16, 24, 32, 40, 48, 56
+    ld t5, \i(t2)
+    li s9, -1
+    bne t5, s9, fail
+    .endr
     //    d. with the tag table in a guest physical gigapage that the G
-    //       stage does not map, the tag load of a load, and of a store,
-    //       raises a load guest-page fault: mtval = the guest virtual
-    //       address of the tag byte, mtval2 = its guest physical
+    //       stage does not map, the tag load of a load, of a store, and of
+    //       cbo.zero raises a load guest-page fault: mtval = the guest
+    //       virtual address of the tag byte, mtval2 = its guest physical
     //       address (the same, as vsatp = Bare) >> 2, GVA = 1, and
     //       mtinst = 0, since the fault is not one of the access of the
     //       instruction.
@@ -165,6 +211,12 @@ main:
     li s4, -1
     mprv_vs
     sd t4, 0(t0)
+    expect_trap CAUSE_LOAD_GUEST_PAGE_FAULT, t3, t6, 1
+    addi s9, t0, 20
+    li s2, 0
+    li s4, -1
+    mprv_vs
+    cbo_zero 25
     expect_trap CAUSE_LOAD_GUEST_PAGE_FAULT, t3, t6, 1
 
     li t0, MSTATUS_MPRV
@@ -221,6 +273,7 @@ gpt:                       // Sv39x4 root table
 .p2align 12
 tag_region:
     .fill 8192, 1, 0
+.p2align 6
 data_buf:
     .fill 64, 1, 0
 #endif

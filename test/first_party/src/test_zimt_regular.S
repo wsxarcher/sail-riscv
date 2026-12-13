@@ -24,6 +24,7 @@
 // mseccfg.MT_MODE: bits 35:34; mseccfg.PMM: bits 33:32.
 #define MT_MODE_SHIFT    34
 #define MT_MODE_TAG4     2
+#define MT_MODE_TAG7     3
 #define PMM_SHIFT        32
 #define PMM_PMLEN_7      2
 
@@ -77,6 +78,15 @@
     add \reg, \reg, t6
     li t6, \tag
     slli t6, t6, 60
+    or \reg, \reg, t6
+.endm
+// 7-bit pointer tag variant (`tag` in bits 63:57).
+.macro ptr7 reg, off, tag
+    la \reg, data_buf
+    li t6, \off
+    add \reg, \reg, t6
+    li t6, \tag
+    slli t6, t6, 57
     or \reg, \reg, t6
 .endm
 
@@ -374,8 +384,25 @@ main:
     cbo_zero 6
     expect_none
     check_block 64, 0
-    //    b. with chunk 6 tagged 7, it traps and zeroes no byte,
+    //    b. every chunk of the cache block is checked regardless of
+    //       which chunk rs1 addresses: a mismatch in chunk 4 (before
+    //       rs1 in chunk 6), in chunk 7 (after rs1 in chunk 5), or in
+    //       chunk 6 (with rs1 in chunk 4) traps and zeroes no byte,
     fill_block 64, -1
+    set_tags 64, 7, 0
+    ptr t1, (64 + 36), 5
+    clear_trap
+    cbo_zero 6
+    expect_swcheck 0
+    check_block 64, -1
+    set_tags 64, 5, 0
+    set_tags 112, 7, 0
+    ptr t1, (64 + 20), 5
+    clear_trap
+    cbo_zero 6
+    expect_swcheck 0
+    check_block 64, -1
+    set_tags 112, 5, 0
     set_tags 96, 7, 0
     ptr t1, 64, 5
     clear_trap
@@ -390,14 +417,53 @@ main:
     expect_none
     check_block 64, 0
     //    d. a tag load fault is at the tag address of the first chunk of
-    //       the block.
+    //       the block, even when rs1 points into a later chunk,
     li t0, UNMAPPED_TAG_TABLE
     csrw CSR_MVITT, t0
-    ptr t1, (64 + 20), 5
+    ptr t1, (64 + 36), 5
     clear_trap
     cbo_zero 6
     csrw CSR_MVITT, s8
     expect_tag_fault 64, 0
+    //    e. with 7-bit pointer tags (if supported), cbo.zero extracts the
+    //       7-bit pointer_tag from rs1 and checks all chunks of the block.
+    li t0, (3 << MT_MODE_SHIFT)
+    csrs CSR_MSECCFG, t0
+    csrr t1, CSR_MSECCFG
+    srli t1, t1, MT_MODE_SHIFT
+    andi t1, t1, 3
+    li t2, MT_MODE_TAG7
+    bne t1, t2, 1f
+    la t0, tag_region
+    li t1, 4096
+    add t0, t0, t1
+    la t2, data_buf
+    srli t2, t2, 4
+    sub t0, t0, t2
+    csrw CSR_MVITT, t0
+    ptr7 t0, 64, 0x5A
+    settag 5, 3
+    fill_block 64, -1
+    ptr7 t1, (64 + 40), 0x5A
+    clear_trap
+    cbo_zero 6
+    expect_none
+    check_block 64, 0
+    fill_block 64, -1
+    ptr7 t0, 112, 0x5B
+    settag 5, 0
+    ptr7 t1, (64 + 20), 0x5A
+    clear_trap
+    cbo_zero 6
+    expect_swcheck 0
+    check_block 64, -1
+1:  li t0, (3 << MT_MODE_SHIFT)
+    csrc CSR_MSECCFG, t0
+    li t0, (MT_MODE_TAG4 << MT_MODE_SHIFT)
+    csrs CSR_MSECCFG, t0
+    csrw CSR_MVITT, s8
+    set_tags 64, 5, 3
+    set_tags 96, 7, 0
 
     // ------------------------------------------------------------------
     // 5. Vector loads and stores check each element: the 32-bit words

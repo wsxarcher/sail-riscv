@@ -121,6 +121,7 @@
 #define CODE_SETTAG      0x28  // settag t1, 0
 #define CODE_SETTAG1     0x30  // settag t1, 1
 #define CODE_SETTAG15    0x38  // settag t1, 15
+#define CODE_CBO_ZERO    0x40  // cbo.zero (t1)
 
 // Section 16: the VITT range of a privilege with Sv39 and 4-bit tags is
 // 2^38 >> 5 = 2^33 bytes, from svittu (vsvittu) for U-mode (VU-mode),
@@ -1145,6 +1146,148 @@ main:
     mprv_off
     expect_none
 
+    //     cbo.zero under Sv39 (issue #132): checks all 4 chunks of the
+    //     64-byte cache block regardless of which chunk rs1 addresses,
+    //     respects MTAG_I, SUM supervisor->user exemption, tagcheck-exempt
+    //     code pages, data store/AMO page-fault priority (reporting the
+    //     pointer-masked rs1), and load page faults on mc_tag_va.
+    la t0, page_a
+    li t4, -1
+    .irp i, 0, 8, 16, 24, 32, 40, 48, 56
+    sd t4, \i(t0)
+    .endr
+    //     chunk 0 mismatches (tag 0) while chunks 1-3 match (tag 5) and
+    //     rs1 points into chunk 2; then chunk 3 mismatches while chunks
+    //     0-2 match and rs1 points into chunk 1; then all 4 match:
+    set_tag tag_s, (VA_A + 0x10), 5
+    set_tag tag_s, (VA_A + 0x20), 5
+    set_tag tag_s, (VA_A + 0x30), 5
+    ptr t1, (VA_A + 36), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_zero 6
+    mprv_off
+    expect_swcheck 0
+    set_tag tag_s, VA_A, 5
+    set_tag tag_s, (VA_A + 0x30), 0
+    ptr t1, (VA_A + 20), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_zero 6
+    mprv_off
+    expect_swcheck 0
+    la t0, page_a
+    .irp i, 0, 8, 16, 24, 32, 40, 48, 56
+    ld t4, \i(t0)
+    li t5, -1
+    bne t4, t5, fail
+    .endr
+    set_tag tag_s, (VA_A + 0x30), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_zero 6
+    mprv_off
+    expect_none
+    la t0, page_a
+    .irp i, 0, 8, 16, 24, 32, 40, 48, 56
+    ld t4, \i(t0)
+    bnez t4, fail
+    .endr
+    set_tag tag_s, VA_A, 0
+    set_tag tag_s, (VA_A + 0x10), 0
+    set_tag tag_s, (VA_A + 0x20), 0
+    set_tag tag_s, (VA_A + 0x30), 0
+    //     mstatus.MTAG_I = 1 with MPRV = 1 suppresses the tag check:
+    la t0, page_a
+    li t4, -1
+    sd t4, 0(t0)
+    li t0, MSTATUS_MTAG_I
+    csrs mstatus, t0
+    ptr t1, (VA_A + 20), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_zero 6
+    mprv_off
+    csrc mstatus, t0
+    expect_none
+    la t0, page_a
+    ld t4, 0(t0)
+    bnez t4, fail
+    //     supervisor cbo.zero to user tagged-data page VA_D (SUM = 1) is
+    //     unchecked:
+    la t0, page_d
+    li t4, -1
+    sd t4, 0(t0)
+    li t0, MSTATUS_SUM
+    csrs mstatus, t0
+    ptr t1, (VA_D + 20), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_zero 6
+    mprv_off
+    csrc mstatus, t0
+    expect_none
+    la t0, page_d
+    ld t4, 0(t0)
+    bnez t4, fail
+    //     in S-mode (menvcfg.CBZE = 1), cbo.zero on VA_XC (exempt code
+    //     page) is unchecked, while on VA_NC (normal code page) it checks:
+    li t0, MENVCFG_CBZE
+    csrs CSR_MENVCFG, t0
+    la t0, page_a
+    li t4, -1
+    sd t4, 0(t0)
+    ptr t1, (VA_A + 20), 5
+    li s2, 0
+    run (VA_XC + CODE_CBO_ZERO), MSTATUS_MPP_S
+    expect_none
+    la t0, page_a
+    ld t4, 0(t0)
+    bnez t4, fail
+    li t4, -1
+    sd t4, 0(t0)
+    ptr t1, (VA_A + 20), 5
+    li s2, 0
+    run (VA_NC + CODE_CBO_ZERO), MSTATUS_MPP_S
+    expect_swcheck 0
+    la t0, page_a
+    ld t4, 0(t0)
+    li t5, -1
+    bne t4, t5, fail
+    li t0, MENVCFG_CBZE
+    csrc CSR_MENVCFG, t0
+    //     on a read-only tagged-data page, the store/AMO page fault
+    //     (xtval = pointer-masked rs1) has priority over the tag check:
+    la t0, page_a
+    map_page 0, (PTE_LEAF | PTE_R | PTE_MTAG)
+    sfence.vma
+    ptr t1, (VA_A + 20), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_zero 6
+    mprv_off
+    expect_trap CAUSE_STORE_PAGE_FAULT, (VA_A + 20)
+    la t0, page_a
+    map_page 0, (DATA_S | PTE_MTAG)
+    sfence.vma
+    //     when the tag byte of VA_A is in unmapped VA_UNM, cbo.zero raises
+    //     a load page fault at VA_UNM with mtinst = 0 and GVA = 0:
+    li t0, (VA_UNM - (VA_A >> 5))
+    csrw CSR_SVITTS, t0
+    ptr t1, (VA_A + 36), 0
+    li s2, 0
+    li s4, -1
+    mprv MSTATUS_MPP_S
+    cbo_zero 6
+    mprv_off
+    expect_trap CAUSE_LOAD_PAGE_FAULT, VA_UNM
+    bnez s4, fail
+    bnez s5, fail
+    li t0, VITT_S
+    csrw CSR_SVITTS, t0
+    la t0, page_a
+    sd zero, 0(t0)
+
     // ------------------------------------------------------------------
     // 15. LR/SC and AMOs are never split: an AMO over the page without
     //     MTAG and the tagged-data page translates its first page only
@@ -2080,7 +2223,7 @@ cleanup:
     sfence.vma
     hfence.gvma
     hfence.vvma
-    li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT)
+    li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT) | MENVCFG_CBZE
     csrc CSR_MENVCFG, t0
     csrc CSR_SENVCFG, t0
     csrc CSR_HENVCFG, t0
@@ -2154,6 +2297,8 @@ code_page:
     settag 6, 1            // CODE_SETTAG1: settag t1, 1
     ecall
     settag 6, 15           // CODE_SETTAG15: settag t1, 15
+    ecall
+    cbo_zero 6             // CODE_CBO_ZERO: cbo.zero (t1)
     ecall
 .p2align 12
 // ld t4, 0(t1) straddling straddle_p0 and straddle_p1, then ecall.
