@@ -122,6 +122,9 @@
 #define CODE_SETTAG1     0x30  // settag t1, 1
 #define CODE_SETTAG15    0x38  // settag t1, 15
 #define CODE_CBO_ZERO    0x40  // cbo.zero (t1)
+#define CODE_CMO_PREF    0x48  // cbo.clean/flush/inval + prefetch.i/r/w (t1)
+#define CODE_CBO_CLEAN   0x64  // cbo.clean (t1)
+#define CODE_CBO_INVAL   0x6C  // cbo.inval (t1)
 
 // Section 16: the VITT range of a privilege with Sv39 and 4-bit tags is
 // 2^38 >> 5 = 2^33 bytes, from svittu (vsvittu) for U-mode (VU-mode),
@@ -153,8 +156,26 @@
 .macro settag rs1, imm4
   .4byte ((0x41 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
 .endm
+.macro cbo_inval rs1
+  .4byte ((0 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_clean rs1
+  .4byte ((1 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_flush rs1
+  .4byte ((2 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
 .macro cbo_zero rs1
   .4byte ((4 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro prefetch_i off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (0 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
+.endm
+.macro prefetch_r off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (1 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
+.endm
+.macro prefetch_w off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (3 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
 .endm
 
 // reg = va with pointer tag `tag`
@@ -1416,6 +1437,213 @@ main:
     csrw CSR_SVITTS, t0
     sfence.vma
 
+    //     Zicbom (cbo.clean, cbo.flush, cbo.inval) and Zicbop
+    //     (prefetch.i/r/w) under Sv39 (issue #136): never tag-checked and
+    //     perform no load tag operation, while pointer masking still masks
+    //     rs1. Offset +84 puts blocks +64, +128 (prefetch +64) and +0
+    //     (prefetch -32) all inside the target 4 KiB tagged-data page.
+    //     At effective privilege S on tagged-data page VA_A (mc_tag = 0)
+    //     through a mismatching tagged pointer, and with svitts pointing
+    //     the tag byte to unmapped VA_UNM (VA_XC exercises prefetch.i on
+    //     an executable page with MTAG = 1):
+    ptr t1, (VA_A + 84), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_clean 6
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 64, 6
+    prefetch_w -32, 6
+    mprv_off
+    expect_none
+    ptr t1, (VA_XC + 84), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    prefetch_i 0, 6
+    mprv_off
+    expect_none
+    li t0, (VA_UNM - (VA_A >> 5))
+    csrw CSR_SVITTS, t0
+    ptr t1, (VA_A + 84), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_clean 6
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 64, 6
+    prefetch_w -32, 6
+    mprv_off
+    expect_none
+    //     Pointer masking still applies to rs1: on unmapped VA_UNM + 84
+    //     with pointer tag 5, Zicbom reports the pointer-masked VA in
+    //     xtval (Zicbop suppresses faults); PMLEN = 16 masks bits 63:48;
+    //     PMM = 0 or mstatus.MXR = 1 leaves rs1 unmasked, faulting on the
+    //     non-canonical address in rs1.
+    ptr t1, (VA_UNM + 84), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_clean 6
+    mprv_off
+    expect_trap CAUSE_STORE_PAGE_FAULT, (VA_UNM + 84)
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_flush 6
+    mprv_off
+    expect_trap CAUSE_STORE_PAGE_FAULT, (VA_UNM + 84)
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_inval 6
+    mprv_off
+    expect_trap CAUSE_STORE_PAGE_FAULT, (VA_UNM + 84)
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    prefetch_i 0, 6
+    prefetch_r 0, 6
+    prefetch_w 0, 6
+    mprv_off
+    expect_none
+    li t0, (3 << PMM_SHIFT)
+    csrs CSR_MENVCFG, t0
+    li t1, (VA_A + 84)
+    li t2, 0xABCD
+    slli t2, t2, 48
+    or t1, t1, t2
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_clean 6
+    mprv_off
+    expect_none
+    li t0, (3 << PMM_SHIFT)
+    csrc CSR_MENVCFG, t0
+    ptr t1, (VA_A + 84), 5
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_clean 6
+    mprv_off
+    li t5, CAUSE_STORE_PAGE_FAULT
+    bne s2, t5, fail
+    bne s3, t1, fail
+    li t0, (PMM_PMLEN_7 << PMM_SHIFT)
+    csrs CSR_MENVCFG, t0
+    li t0, MSTATUS_MXR
+    csrs mstatus, t0
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_clean 6
+    mprv_off
+    csrc mstatus, t0
+    li t5, CAUSE_STORE_PAGE_FAULT
+    bne s2, t5, fail
+    bne s3, t1, fail
+    li t0, VITT_S
+    csrw CSR_SVITTS, t0
+    //     A faulting Zicbom writing nonzero mtinst deposits the code-page
+    //     MTAG bit in mstatus.MTAG_I (1 from VA_XC, 0 from VA_NC):
+    li t0, MENVCFG_CBCFE
+    csrs CSR_MENVCFG, t0
+    li t0, MSTATUS_MTAG_I
+    csrc mstatus, t0
+    ptr t1, (VA_UNM + 84), 5
+    li s2, 0
+    run (VA_XC + CODE_CBO_CLEAN), MSTATUS_MPP_S
+    expect_trap CAUSE_STORE_PAGE_FAULT, (VA_UNM + 84)
+    beqz s4, fail
+    li t0, MSTATUS_MTAG_I
+    and t2, s6, t0
+    beqz t2, fail
+    ptr t1, (VA_UNM + 84), 5
+    li s2, 0
+    run (VA_NC + CODE_CBO_CLEAN), MSTATUS_MPP_S
+    expect_trap CAUSE_STORE_PAGE_FAULT, (VA_UNM + 84)
+    beqz s4, fail
+    li t0, MSTATUS_MTAG_I
+    and t2, s6, t0
+    bnez t2, fail
+    csrc mstatus, t0
+    li t0, MENVCFG_CBCFE
+    csrc CSR_MENVCFG, t0
+    //     Direct execution in S, U, VS and VU-mode on non-exempt code
+    //     pages (VA_NC, VA_UC) with mismatching tagged pointers to tagged-
+    //     data pages (VA_A, VA_D) and unmapped tag tables, for CBIE = 0b11
+    //     (inval), CBIE = 0b01 (flush), and CBIE = 0b00 (illegal/virtual
+    //     instruction with no tag access):
+    csrr a4, CSR_HENVCFG
+    csrr a5, vsatp
+    csrr a6, CSR_VSVITTS
+    csrr a7, CSR_VSVITTU
+    la t0, root_table
+    srli t0, t0, RISCV_PGSHIFT
+    li t2, SATP_MODE_SV39
+    slli t2, t2, 60
+    or t0, t0, t2
+    csrw vsatp, t0
+    hfence.vvma
+    li t0, ENVCFG_MT_PMM | HENVCFG_CBCFE | HENVCFG_CBIE
+    csrs CSR_HENVCFG, t0
+    li t0, MENVCFG_CBCFE | MENVCFG_CBIE
+    csrs CSR_MENVCFG, t0
+    csrs CSR_SENVCFG, t0
+    li t0, (VA_UNM - (TVA >> 5))
+    csrw CSR_SVITTS, t0
+    csrw CSR_SVITTU, t0
+    csrw CSR_VSVITTS, t0
+    csrw CSR_VSVITTU, t0
+    ptr t1, (VA_A + 84), 5
+    li s2, 0
+    run (VA_NC + CODE_CMO_PREF), MSTATUS_MPP_S
+    expect_none
+    run (VA_NC + CODE_CMO_PREF), MSTATUS_MPP_S | MSTATUS_MPV
+    expect_none
+    ptr t1, (VA_D + 84), 5
+    run (VA_UC + CODE_CMO_PREF), 0
+    expect_none
+    run (VA_UC + CODE_CMO_PREF), MSTATUS_MPV
+    expect_none
+    //     CBIE = 0b01 (cbo.inval executes flush):
+    li t0, 0x20
+    csrc CSR_MENVCFG, t0
+    csrc CSR_SENVCFG, t0
+    csrc CSR_HENVCFG, t0
+    ptr t1, (VA_A + 84), 5
+    run (VA_NC + CODE_CMO_PREF), MSTATUS_MPP_S
+    expect_none
+    run (VA_NC + CODE_CMO_PREF), MSTATUS_MPP_S | MSTATUS_MPV
+    expect_none
+    ptr t1, (VA_D + 84), 5
+    run (VA_UC + CODE_CMO_PREF), 0
+    expect_none
+    run (VA_UC + CODE_CMO_PREF), MSTATUS_MPV
+    expect_none
+    //     CBIE = 0b00: virtual-instruction in VS-mode when henvcfg.CBIE = 0
+    //     and menvcfg.CBIE != 0; illegal-instruction when menvcfg.CBIE = 0:
+    li t0, HENVCFG_CBIE
+    csrc CSR_HENVCFG, t0
+    ptr t1, (VA_A + 84), 5
+    li s2, 0
+    run (VA_NC + CODE_CBO_INVAL), MSTATUS_MPP_S | MSTATUS_MPV
+    li t5, CAUSE_VIRTUAL_INSTRUCTION
+    bne s2, t5, fail
+    li t0, MENVCFG_CBIE
+    csrc CSR_MENVCFG, t0
+    li s2, 0
+    run (VA_NC + CODE_CBO_INVAL), MSTATUS_MPP_S
+    li t5, CAUSE_ILLEGAL_INSTRUCTION
+    bne s2, t5, fail
+    li t0, MENVCFG_CBCFE | MENVCFG_CBIE
+    csrc CSR_MENVCFG, t0
+    csrc CSR_SENVCFG, t0
+    csrw CSR_HENVCFG, a4
+    csrw vsatp, a5
+    hfence.vvma
+    li t0, VITT_S
+    csrw CSR_SVITTS, t0
+    li t0, VITT_U
+    csrw CSR_SVITTU, t0
+    csrw CSR_VSVITTS, a6
+    csrw CSR_VSVITTU, a7
+
     // ------------------------------------------------------------------
     // 15. LR/SC and AMOs are never split: an AMO over the page without
     //     MTAG and the tagged-data page translates its first page only
@@ -1549,6 +1777,18 @@ main:
     ld t4, 0x48(a4)
     bne t4, t3, fail
     sd a5, 0x48(a4)
+    //     Zicbom and Zicbop are not regular loads or stores (issue #136),
+    //     so they are not subject to VITT-range protection either:
+    li s2, 0
+    mprv MSTATUS_MPP_S
+    cbo_clean 6
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 32, 6
+    prefetch_w -32, 6
+    mprv_off
+    expect_none
     mv s9, sp
     li sp, (VA_TS + 0x10)
     li s2, 0
@@ -2214,6 +2454,27 @@ main:
     li s2, 0
     run (VA_UC + CODE_LD), 0
     expect_trap CAUSE_LOAD_PAGE_FAULT, (VA_TU_ALIAS + TAG_OFF(VA_D + 0x40) + VITT_S_OFF)
+    //     Zicbom with pointer masking on the upper alias of VA_D: with
+    //     UKTE, Svukte rejects the pointer-masked upper-half VA; without
+    //     UKTE, it succeeds without computing the non-canonical tag VA:
+    li t1, ((VA_D + UPPER + 84) & 0x0FFFFFFFFFFFFFFF) | (5 << 60)
+    li s2, 0
+    mprv 0
+    cbo_clean 6
+    mprv_off
+    expect_none
+    li t0, ENVCFG_UKTE
+    csrs CSR_SENVCFG, t0
+    li s2, 0
+    mprv 0
+    cbo_clean 6
+    mprv_off
+    expect_trap CAUSE_STORE_PAGE_FAULT, (VA_D + UPPER + 84)
+    li s2, 0
+    mprv 0
+    prefetch_r 0, 6
+    mprv_off
+    expect_none
     //  b. Effective privilege U (MPRV): with UKTE, a load raises the load
     //     page fault at the tag address in the upper half; without it, it
     //     is performed.
@@ -2343,7 +2604,7 @@ fail:
     ret
 
 cleanup:
-    li t0, MSTATUS_MPRV | MSTATUS_SUM | MSTATUS_MTAG_I
+    li t0, MSTATUS_MPRV | MSTATUS_SUM | MSTATUS_MXR | MSTATUS_MTAG_I
     csrc mstatus, t0
     csrw satp, zero
     csrw vsatp, zero
@@ -2351,7 +2612,7 @@ cleanup:
     sfence.vma
     hfence.gvma
     hfence.vvma
-    li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT) | MENVCFG_CBZE
+    li t0, (3 << MT_MODE_SHIFT) | (3 << PMM_SHIFT) | MENVCFG_CBZE | MENVCFG_CBCFE | MENVCFG_CBIE
     csrc CSR_MENVCFG, t0
     csrc CSR_SENVCFG, t0
     csrc CSR_HENVCFG, t0
@@ -2427,6 +2688,17 @@ code_page:
     settag 6, 15           // CODE_SETTAG15: settag t1, 15
     ecall
     cbo_zero 6             // CODE_CBO_ZERO: cbo.zero (t1)
+    ecall
+    cbo_clean 6            // CODE_CMO_PREF: Zicbom + Zicbop on t1
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 64, 6
+    prefetch_w -32, 6
+    ecall
+    cbo_clean 6            // CODE_CBO_CLEAN: cbo.clean (t1)
+    ecall
+    cbo_inval 6            // CODE_CBO_INVAL: cbo.inval (t1)
     ecall
 .p2align 12
 // ld t4, 0(t1) straddling straddle_p0 and straddle_p1, then ecall.

@@ -227,7 +227,9 @@ function zimt_tagged_data_page(page : ext_ptw, eff_priv : Privilege) -> bool =
 
 // Whether an access is a regular load or store of data (see the implicit
 // tag checks below): scalar loads and stores (also HLV*/HSV*), LR/SC,
-// AMOs, vector element accesses and cbo.zero. HLVX* use LoadExecute.
+// AMOs, vector element accesses and cbo.zero. HLVX* use LoadExecute;
+// Zicbom (cbo.clean, cbo.flush, cbo.inval) and Zicbop (prefetch.i/r/w)
+// do not perform regular loads or stores (riscv-memory-tagging issue #136).
 function zimt_regular_access(access : MemoryAccessType(mem_payload)) -> bool =
   match access {
     Load(Data)                   => true,
@@ -342,9 +344,10 @@ function zimt_vitt_protected(vaddr, width, access, access_info) = {
 // protection, a failed SC.W may be treated like a store"). Not checked:
 // HLVX* (they "always generate unchecked loads"), prefetches (hints that
 // perform no memory access), cbo.clean, cbo.flush and cbo.inval (cache
-// block operations, not loads or stores), shadow stack accesses (to
-// shadow stack pages, whose -W- permission is not that of a regular
-// access) and the tag accesses themselves.
+// block operations, not regular loads or stores; riscv-memory-tagging
+// issue #136), shadow stack accesses (to shadow stack pages, whose -W-
+// permission is not that of a regular access) and the tag accesses
+// themselves.
 //
 // When memory tagging is active for a regular access
 // (zimt_access_mt_mode gives its MT_MODE), it is checked unless it is

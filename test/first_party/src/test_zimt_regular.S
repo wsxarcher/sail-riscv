@@ -56,8 +56,26 @@
 .macro settag rs1, imm4
   .4byte ((0x41 << 25) | (\imm4 << 20) | (\rs1 << 15) | (0x4 << 12) | 0x73)
 .endm
+.macro cbo_inval rs1
+  .4byte ((0 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_clean rs1
+  .4byte ((1 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_flush rs1
+  .4byte ((2 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
 .macro cbo_zero rs1
   .4byte ((4 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro prefetch_i off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (0 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
+.endm
+.macro prefetch_r off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (1 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
+.endm
+.macro prefetch_w off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (3 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
 .endm
 // amocas.q rd, rs2, (rs1): rd and rs2 are even (register pairs).
 .macro amocas_q rd, rs2, rs1
@@ -457,6 +475,15 @@ main:
     cbo_zero 6
     expect_swcheck 0
     check_block 64, -1
+    //       Zicbom and Zicbop are unchecked under 7-bit tags too,
+    clear_trap
+    cbo_clean 6
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 32, 6
+    prefetch_w -32, 6
+    expect_none
 1:  li t0, (3 << MT_MODE_SHIFT)
     csrc CSR_MSECCFG, t0
     li t0, (MT_MODE_TAG4 << MT_MODE_SHIFT)
@@ -464,6 +491,59 @@ main:
     csrw CSR_MVITT, s8
     set_tags 64, 5, 3
     set_tags 96, 7, 0
+    //    f. Zicbom (cbo.clean, cbo.flush, cbo.inval) and Zicbop
+    //       (prefetch.i/r/w) are never checked accesses (issue #136):
+    //       pointer masking still masks rs1, while neither a tag mismatch
+    //       nor an unmapped tag table raises an exception,
+    fill_block 64, -1
+    ptr t1, (64 + 20), 6
+    clear_trap
+    cbo_clean 6
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 32, 6
+    prefetch_w -32, 6
+    expect_none
+    check_block 64, -1
+    li t0, UNMAPPED_TAG_TABLE
+    csrw CSR_MVITT, t0
+    clear_trap
+    cbo_clean 6
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 32, 6
+    prefetch_w -32, 6
+    csrw CSR_MVITT, s8
+    expect_none
+    //       whereas disabling pointer masking leaves the tag bits in rs1
+    //       unmasked, faulting outside RAM for Zicbom (Zicbop suppresses
+    //       faults).
+    li t0, (3 << PMM_SHIFT)
+    csrc CSR_MSECCFG, t0
+    clear_trap
+    cbo_clean 6
+    li t6, CAUSE_STORE_ACCESS
+    bne s2, t6, fail
+    bne s3, t1, fail
+    clear_trap
+    cbo_flush 6
+    li t6, CAUSE_STORE_ACCESS
+    bne s2, t6, fail
+    bne s3, t1, fail
+    clear_trap
+    cbo_inval 6
+    li t6, CAUSE_STORE_ACCESS
+    bne s2, t6, fail
+    bne s3, t1, fail
+    clear_trap
+    prefetch_i 0, 6
+    prefetch_r 32, 6
+    prefetch_w -32, 6
+    expect_none
+    li t0, (PMM_PMLEN_7 << PMM_SHIFT)
+    csrs CSR_MSECCFG, t0
 
     // ------------------------------------------------------------------
     // 5. Vector loads and stores check each element: the 32-bit words
@@ -842,7 +922,8 @@ main:
     bne t3, t5, fail
     //    b. so does cbo.zero of the block at data_buf + 64 (chunk 6 tagged
     //       7) with the store address trigger on the block, which it does
-    //       not zero,
+    //       not zero, and Zicbom instructions still match store address
+    //       triggers on the block,
     fill_block 64, -1
     ptr t1, 64, 5
     arm MCONTROL6_M_STORE, 64
@@ -851,6 +932,22 @@ main:
     disarm
     expect_breakpoint 64, 0
     check_block 64, -1
+    ptr t1, (64 + 20), 6
+    arm MCONTROL6_M_STORE, 64
+    clear_trap
+    cbo_clean 6
+    disarm
+    expect_breakpoint 64, 0
+    arm MCONTROL6_M_STORE, 64
+    clear_trap
+    cbo_flush 6
+    disarm
+    expect_breakpoint 64, 0
+    arm MCONTROL6_M_STORE, 64
+    clear_trap
+    cbo_inval 6
+    disarm
+    expect_breakpoint 64, 0
     //    c. and element 4 (chunk 9, tag 6) of vle32.v from data_buf + 128
     //       through a pointer with tag 5, with a load address trigger on
     //       it, after elements 0-3 (vstart = 4), which it loads (v2 holds
@@ -983,6 +1080,13 @@ main:
     arm_tag MCONTROL6_M_LOAD, 64
     clear_trap
     cbo_zero 6
+    ptr t1, (64 + 20), 6
+    cbo_clean 6
+    cbo_flush 6
+    cbo_inval 6
+    prefetch_i 0, 6
+    prefetch_r 32, 6
+    prefetch_w -32, 6
     disarm
     expect_none
     check_block 64, 0

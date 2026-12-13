@@ -186,10 +186,14 @@ foreach(idx RANGE 0 ${test_last} 4)
     set(override_config "${CMAKE_CURRENT_SOURCE_DIR}/src/${override_config}")
 
     set(elf "${arch}_${test_source}.elf")
+    set(extra_deps)
+    if (test_source STREQUAL "test_zimt_vitt_amo.S")
+        list(APPEND extra_deps "src/test_zimt_paging.S")
+    endif()
 
     add_custom_command(
         OUTPUT ${elf}
-        DEPENDS ${common_deps} "src/${test_source}"
+        DEPENDS ${common_deps} "src/${test_source}" ${extra_deps}
         COMMAND ${CROSS_COMPILER_COMMAND_RV${xlen}}
             # The ISA string to compile for.
             # TODO: We should get this from running sail_riscv_sim `--print-isa-string`

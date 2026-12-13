@@ -31,8 +31,26 @@
 #define SWCHECK_TVAL_MEM_TAG 4
 #define MSTATUS_MPP_S    (1 << 11)
 
+.macro cbo_inval rs1
+  .4byte ((0 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_clean rs1
+  .4byte ((1 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro cbo_flush rs1
+  .4byte ((2 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
 .macro cbo_zero rs1
   .4byte ((4 << 20) | (\rs1 << 15) | (2 << 12) | 0x0F)
+.endm
+.macro prefetch_i off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (0 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
+.endm
+.macro prefetch_r off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (1 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
+.endm
+.macro prefetch_w off, rs1
+  .4byte ((((\off) & 0xFE0) << 20) | (3 << 20) | (\rs1 << 15) | (6 << 12) | 0x13)
 .endm
 
 // A guest physical gigapage that the G stage does not map.
@@ -190,6 +208,19 @@ main:
     li s9, -1
     bne t5, s9, fail
     .endr
+    //        Zicbom and Zicbop are never checked accesses (issue #136):
+    addi t6, t1, 20
+    li s2, 0
+    mprv_vs
+    cbo_clean 31
+    cbo_flush 31
+    cbo_inval 31
+    prefetch_i 0, 31
+    prefetch_r 32, 31
+    prefetch_w -32, 31
+    li t5, MSTATUS_MPRV
+    csrc mstatus, t5
+    bnez s2, fail
     //    d. with the tag table in a guest physical gigapage that the G
     //       stage does not map, the tag load of a load, of a store, and of
     //       cbo.zero raises a load guest-page fault: mtval = the guest
@@ -218,6 +249,19 @@ main:
     mprv_vs
     cbo_zero 25
     expect_trap CAUSE_LOAD_GUEST_PAGE_FAULT, t3, t6, 1
+    //       Zicbom and Zicbop perform no load tag operation, so an
+    //       unmapped vsvitts guest physical page causes no trap:
+    li s2, 0
+    mprv_vs
+    cbo_clean 25
+    cbo_flush 25
+    cbo_inval 25
+    prefetch_i 0, 25
+    prefetch_r 32, 25
+    prefetch_w -32, 25
+    li t5, MSTATUS_MPRV
+    csrc mstatus, t5
+    bnez s2, fail
     //    e. fault-only-first vector loads at effective privilege VS (issue
     //       #134): element 0 load-tag guest-page fault traps with vl
     //       unmodified; when element 0's tag byte is at the last byte of
